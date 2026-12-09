@@ -444,7 +444,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     expect(screen.getByRole('button', { name: /เปิดโฟลเดอร์/ })).toBeDisabled();
   });
 
-  it('runs Antigravity Native "วิเคราะห์และสรุป" in a background conversation, hides raw prompt box, and auto-polls until summary updates', async () => {
+  it('runs Antigravity Native "วิเคราะห์และสรุป" in the current chat, hides raw prompt box, and auto-polls until summary updates', async () => {
     const base = buildDemoSnapshot('default');
     const pendingMeeting = {
       ...base.selectedMeeting!,
@@ -507,11 +507,14 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       );
       expect(bridge.sendChatPrompt).toHaveBeenCalledWith(
         'Analyze audio and summarize in background',
-        { target: 'new' }
+        { target: 'current' }
       );
     });
 
-    // Raw prompt preview should NOT clutter the view when background dispatch succeeded
+    // Status bar indicates current chat and raw prompt preview stays hidden
+    expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toHaveTextContent(
+      /กำลังวิเคราะห์และสรุปในแชทปัจจุบัน/
+    );
     expect(screen.queryByText('Prompt สำหรับ Agent')).not.toBeInTheDocument();
 
     // Background polling should eventually pick up the saved summary and clear the banner
@@ -525,7 +528,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
   });
 
-  it('dispatches "สรุปประชุม" to background conversation and falls back cleanly in Global View when message capability is absent', async () => {
+  it('dispatches "สรุปประชุม" to current chat, cancels tracking without deleting current chat, and falls back cleanly in Global View', async () => {
     const base = buildDemoSnapshot('default');
     const transcriptOnly = {
       ...base.selectedMeeting!,
@@ -547,15 +550,27 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       meetingId: transcriptOnly.id,
       prompt: 'Summarize meeting from transcript',
     });
+    bridge.cancelBackgroundJob = vi.fn();
 
     const first = render(<App initialSnapshot={snap} injectedBridge={bridge} />);
     fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
     await waitFor(() => {
       expect(bridge.sendChatPrompt).toHaveBeenCalledWith('Summarize meeting from transcript', {
-        target: 'new',
+        target: 'current',
       });
     });
-    expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+    const statusBar = screen.getByRole('status', { name: 'สถานะ Background Agent' });
+    expect(statusBar).toHaveTextContent(/กำลังวิเคราะห์และสรุปในแชทปัจจุบัน/);
+
+    // Clicking ยกเลิก in current-chat mode stops tracking without calling cancelBackgroundJob (never deletes current chat)
+    fireEvent.click(screen.getByRole('button', { name: 'ยกเลิก' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+      expect(
+        screen.getByText('หยุดติดตามแล้ว — หาก Agent ยังทำงานในแชท สามารถกดหยุดได้ที่หน้าต่างแชท')
+      ).toBeInTheDocument();
+    });
+    expect(bridge.cancelBackgroundJob).not.toHaveBeenCalled();
     first.unmount();
 
     // Global Sidebar View fallback (canSendMessage === false)
@@ -955,5 +970,197 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       pauseSpy.mockRestore();
       loadSpy.mockRestore();
     }
+  });
+
+  it('cancels an active Whisper/Gemini transcription in 1 click from the progress bar (including standalone bar when summary exists)', async () => {
+    const base = buildDemoSnapshot('default');
+    const selected = base.selectedMeeting!;
+    const runningSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...selected,
+        status: 'transcribing',
+      },
+      transcriptionJob: {
+        meetingId: selected.id,
+        engine: 'local_whisper',
+        status: 'running',
+        percent: 42,
+        currentStep: 1,
+        totalSteps: 2,
+        message: 'กำลังถอดเสียง รอบที่ 1 · Chunk #1 (Mic) (1/2)...',
+        error: null,
+      },
+    };
+    const cancelledSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...selected,
+        status: 'summarized',
+        lastError: null,
+      },
+      transcriptionJob: null,
+    };
+
+    let resolveCancel!: (v: MeetingSnapshot) => void;
+    const bridge = makeMockBridge(runningSnap);
+    bridge.cancelTranscription = vi.fn().mockImplementation(
+      () =>
+        new Promise<MeetingSnapshot>((resolve) => {
+          resolveCancel = resolve;
+        })
+    );
+
+    render(<App initialSnapshot={runningSnap} injectedBridge={bridge} />);
+
+    // Progress bar is visible even though selected meeting already has a summary and re-analyze panel is collapsed
+    const statusBar = screen.getByRole('status', { name: 'สถานะการถอดเสียง' });
+    expect(statusBar).toHaveTextContent('42%');
+
+    const cancelBtn = screen.getByRole('button', { name: 'ยกเลิก' });
+    fireEvent.click(cancelBtn);
+
+    // Immediately transitions to disabled "กำลังยกเลิก..."
+    expect(screen.getByRole('button', { name: 'กำลังยกเลิก...' })).toBeDisabled();
+    expect(bridge.cancelTranscription).toHaveBeenCalledWith({
+      projectPath: runningSnap.projectPath,
+      meetingId: selected.id,
+    });
+
+    resolveCancel(cancelledSnap);
+    await waitFor(() => {
+      expect(screen.queryByRole('status', { name: 'สถานะการถอดเสียง' })).not.toBeInTheDocument();
+      expect(screen.getByText('ยกเลิกการถอดเสียงแล้ว')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+  });
+
+  it('cancels a running Background Agent job, passes conversationId, and shows appropriate toast for delete vs fallback', async () => {
+    const base = buildDemoSnapshot('default');
+    const unsummarized = base.meetings[1];
+    const runningBgSnap: MeetingSnapshot = {
+      ...base,
+      environment: { ...base.environment, conversationServiceReady: true },
+      selectedMeeting: unsummarized,
+      backgroundAgentJob: {
+        meetingId: unsummarized.id,
+        conversationId: 'conv-live-77',
+        title: `สรุปประชุม: ${unsummarized.title}`,
+        label: 'วิเคราะห์และสรุป',
+        baselineSummaryUpdatedAt: null,
+        startedAt: Date.now() - 3000,
+        status: 'running',
+        runState: 'RUN_STATE_RUNNING',
+        error: null,
+      },
+    };
+    const clearedSnap: MeetingSnapshot = {
+      ...runningBgSnap,
+      backgroundAgentJob: null,
+    };
+
+    // Case 1: DeleteConversation succeeds
+    const bridge1 = makeMockBridge(runningBgSnap);
+    bridge1.cancelBackgroundJob = vi.fn().mockResolvedValue({
+      ok: true,
+      cancelled: true,
+      deletedConversation: true,
+      conversationId: 'conv-live-77',
+      deleteError: null,
+      snapshot: clearedSnap,
+    });
+
+    const view1 = render(<App initialSnapshot={runningBgSnap} injectedBridge={bridge1} />);
+    expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'ยกเลิก' }));
+
+    await waitFor(() => {
+      expect(bridge1.cancelBackgroundJob).toHaveBeenCalledWith({
+        projectPath: runningBgSnap.projectPath,
+        meetingId: unsummarized.id,
+        conversationId: 'conv-live-77',
+      });
+      expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+      expect(screen.getByText('ยกเลิกการวิเคราะห์และลบแชท Background แล้ว')).toBeInTheDocument();
+    });
+    view1.unmount();
+
+    // Case 2: DeleteConversation unavailable -> fallback toast
+    const bridge2 = makeMockBridge(runningBgSnap);
+    bridge2.cancelBackgroundJob = vi.fn().mockResolvedValue({
+      ok: true,
+      cancelled: true,
+      deletedConversation: false,
+      conversationId: 'conv-live-77',
+      deleteError: null,
+      snapshot: clearedSnap,
+    });
+
+    render(<App initialSnapshot={runningBgSnap} injectedBridge={bridge2} />);
+    fireEvent.click(screen.getByRole('button', { name: 'ยกเลิก' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+      expect(
+        screen.getByText(
+          'หยุดติดตามแล้ว — หากแชท Background ยังทำงานอยู่ สามารถกดหยุดเองได้ที่แถบซ้าย'
+        )
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('surfaces real host error when current-chat sendMessage fails and allows retrying in a new background chat', async () => {
+    const base = buildDemoSnapshot('default');
+    const transcriptOnly = {
+      ...base.selectedMeeting!,
+      hasSummary: false,
+      summaryMarkdown: '',
+      summaryUpdatedAt: null,
+      hasTranscript: true,
+      hasPendingAudio: false,
+    };
+    const snap: MeetingSnapshot = {
+      ...base,
+      config: { ...base.config, defaultEngine: 'local_whisper' },
+      meetings: [transcriptOnly, ...base.meetings.slice(1)],
+      selectedMeeting: transcriptOnly,
+    };
+
+    const bridge = makeMockBridge(snap);
+    bridge.buildPrompt = vi.fn().mockResolvedValue({
+      action: 'summarize',
+      meetingId: transcriptOnly.id,
+      prompt: 'Summarize meeting from transcript',
+    });
+    bridge.sendChatPrompt = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'Host ปฏิเสธ ui/message (target=current): active turn in progress',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        conversationId: 'conv-retry-bg-1',
+      });
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /ส่งคำสั่งเข้าแชทไม่สำเร็จ: Host ปฏิเสธ ui\/message \(target=current\): active turn in progress/
+      );
+      expect(
+        screen.getByRole('button', { name: 'ลองส่งเข้าแชทใหม่ (Background)' })
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'ลองส่งเข้าแชทใหม่ (Background)' }));
+    await waitFor(() => {
+      expect(bridge.sendChatPrompt).toHaveBeenLastCalledWith('Summarize meeting from transcript', {
+        target: 'new',
+      });
+      expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+    });
   });
 });

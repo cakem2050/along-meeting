@@ -3,6 +3,7 @@ import {
   AudioPlaybackSchema,
   BrowseDirsResultSchema,
   BuiltPromptSchema,
+  CancelBgJobResultSchema,
   DispatchBackgroundResultSchema,
   ExportPdfResultSchema,
   MeetingSnapshotSchema,
@@ -12,6 +13,7 @@ import {
   type AudioPlayback,
   type BrowseDirsResult,
   type BuiltPrompt,
+  type CancelBgJobResult,
   type DispatchBackgroundResult,
   type ExportPdfResult,
   type MeetingSnapshot,
@@ -59,6 +61,7 @@ export interface SendChatPromptOptions {
 export interface SendChatPromptResult {
   ok: boolean;
   conversationId?: string;
+  error?: string;
 }
 
 export interface MeetingBridge {
@@ -112,6 +115,10 @@ export interface MeetingBridge {
     forceRetranscribe?: boolean;
     excludeMic?: boolean;
   }): Promise<MeetingSnapshot>;
+  cancelTranscription?(params: {
+    projectPath?: string;
+    meetingId: string;
+  }): Promise<MeetingSnapshot>;
   buildPrompt(params: {
     projectPath?: string;
     meetingId: string;
@@ -156,6 +163,11 @@ export interface MeetingBridge {
     projectPath?: string;
     meetingId: string;
   }): Promise<MeetingSnapshot>;
+  cancelBackgroundJob?(params: {
+    projectPath?: string;
+    meetingId: string;
+    conversationId?: string;
+  }): Promise<CancelBgJobResult>;
   canSendMessage(): boolean;
   sendChatPrompt(text: string, options?: SendChatPromptOptions): Promise<SendChatPromptResult>;
 }
@@ -189,6 +201,8 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       callTypedTool(requireApp(), 'app_meeting_update_meta', params, MeetingSnapshotSchema),
     startTranscription: (params) =>
       callTypedTool(requireApp(), 'app_meeting_start_transcription', params, MeetingSnapshotSchema),
+    cancelTranscription: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_cancel_transcription', params, MeetingSnapshotSchema),
     buildPrompt: (params) =>
       callTypedTool(requireApp(), 'app_meeting_build_prompt', params, BuiltPromptSchema),
     readAudio: (params) =>
@@ -224,6 +238,8 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       ),
     dismissBackgroundJob: (params) =>
       callTypedTool(requireApp(), 'app_meeting_dismiss_bg_job', params, MeetingSnapshotSchema),
+    cancelBackgroundJob: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_cancel_bg_job', params, CancelBgJobResultSchema),
     canSendMessage: () => {
       if (!hostReady || !app || typeof app.sendMessage !== 'function') return false;
       if (typeof app.getHostCapabilities === 'function') {
@@ -234,7 +250,9 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       return true;
     },
     sendChatPrompt: async (text, options) => {
-      if (!app || typeof app.sendMessage !== 'function') return { ok: false };
+      if (!app || typeof app.sendMessage !== 'function') {
+        return { ok: false, error: 'MCP host does not expose sendMessage()' };
+      }
       try {
         const isBackground = options?.target === 'new';
         const res = await app.sendMessage({
@@ -244,7 +262,18 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
             ? { _meta: { 'com.google.antigravity/message': { target: 'new' } } }
             : {}),
         });
-        if (res?.isError) return { ok: false };
+        if (res?.isError) {
+          const detail =
+            typeof res.message === 'string' && res.message.trim()
+              ? res.message.trim()
+              : typeof res.error === 'string' && res.error.trim()
+                ? res.error.trim()
+                : JSON.stringify(res);
+          return {
+            ok: false,
+            error: `Host ปฏิเสธ ui/message (target=${isBackground ? 'new' : 'current'}): ${detail}`,
+          };
+        }
         const meta = res?._meta as Record<string, unknown> | undefined;
         const agyMeta = meta?.['com.google.antigravity/message'] as
           | { conversationId?: unknown }
@@ -254,8 +283,12 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
             ? agyMeta.conversationId
             : undefined;
         return conversationId ? { ok: true, conversationId } : { ok: true };
-      } catch {
-        return { ok: false };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          error: `ui/message error (target=${options?.target === 'new' ? 'new' : 'current'}): ${msg}`,
+        };
       }
     },
   };

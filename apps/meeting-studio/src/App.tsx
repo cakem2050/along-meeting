@@ -161,6 +161,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const [bmText, setBmText] = useState('');
   const [bmTag, setBmTag] = useState('note');
   const [generatedPrompt, setGeneratedPrompt] = useState<string | null>(null);
+  const [failedCurrentDispatch, setFailedCurrentDispatch] = useState<{
+    prompt: string;
+    label: string;
+    meeting: MeetingItem;
+  } | null>(null);
   const [highlightedSegmentSec, setHighlightedSegmentSec] = useState<number | null>(null);
   const [bgAgentJob, setBgAgentJob] = useState<BgAgentJobState | null>(null);
   const [chunkPlayRequest, setChunkPlayRequest] = useState<ChunkPlayRequest | null>(null);
@@ -309,6 +314,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         title: snapshot.backgroundAgentJob.title,
         baselineSummaryUpdatedAt: snapshot.backgroundAgentJob.baselineSummaryUpdatedAt ?? null,
         conversationId: snapshot.backgroundAgentJob.conversationId,
+        target: 'new',
         startedAt: snapshot.backgroundAgentJob.startedAt,
         status: snapshot.backgroundAgentJob.status,
         error: snapshot.backgroundAgentJob.error ?? null,
@@ -450,6 +456,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     setExcludeMicOnTranscribe(false);
     setChunkPlayRequest(null);
     setGeneratedPrompt(null);
+    setFailedCurrentDispatch(null);
     setHighlightedSegmentSec(null);
     setConfirmAction(null);
     if (window.innerWidth <= 720) setSidebarOpen(false);
@@ -608,26 +615,56 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     if (bridge.canSendMessage()) {
       const res = await bridge.sendChatPrompt(promptText, { target });
       if (res.ok) {
-        if (target === 'new' && options?.meeting) {
+        setFailedCurrentDispatch(null);
+        setErrorMsg(null);
+        if (options?.meeting) {
           setGeneratedPrompt(null);
           setBgAgentJob({
             meetingId: options.meeting.id,
             label,
             baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
-            conversationId: res.conversationId,
+            conversationId: target === 'new' ? res.conversationId : undefined,
+            target,
             startedAt: Date.now(),
             status: 'running',
             error: null,
           });
-          showToast(`${label} — กำลังรันใน Background`);
+          showToast(
+            target === 'current'
+              ? `${label} — ส่งเข้าแชทปัจจุบันแล้ว`
+              : `${label} — กำลังรันใน Background`
+          );
         } else {
           setGeneratedPrompt(promptText);
           showToast(`${label} — ส่งเข้าแชทแล้ว`);
         }
         return;
       }
+
+      const detail = res.error || `Host ปฏิเสธ ui/message (target=${target})`;
+      setErrorMsg(`ส่งคำสั่งเข้าแชทไม่สำเร็จ: ${detail}`);
+      setGeneratedPrompt(promptText);
+      if (target === 'current' && options?.meeting) {
+        setFailedCurrentDispatch({
+          prompt: promptText,
+          label,
+          meeting: options.meeting,
+        });
+      } else {
+        setFailedCurrentDispatch(null);
+      }
+      try {
+        await navigator.clipboard.writeText(promptText);
+        showToast(
+          target === 'current'
+            ? 'ส่งเข้าแชทปัจจุบันไม่สำเร็จ — คัดลอก Prompt สำรองไว้แล้ว'
+            : 'ส่งเข้าแชท Background ไม่สำเร็จ — คัดลอก Prompt สำรองไว้แล้ว'
+        );
+      } catch {
+        showToast('ส่งคำสั่งเข้าแชทไม่สำเร็จ — ดูรายละเอียดด้านบน');
+      }
+      return;
     } else if (
-      target === 'new' &&
       options?.meeting &&
       snapshot?.environment.conversationServiceReady &&
       bridge.dispatchBackground
@@ -642,6 +679,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
           baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
         });
         if (res.ok) {
+          setFailedCurrentDispatch(null);
           setGeneratedPrompt(null);
           setBgAgentJob({
             meetingId: options.meeting.id,
@@ -649,6 +687,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
             title: res.title || `สรุปประชุม: ${options.meeting.title}`,
             baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
             conversationId: res.conversationId,
+            target: 'new',
             startedAt: res.job?.startedAt || Date.now(),
             status: 'running',
             error: null,
@@ -660,14 +699,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     }
+    setFailedCurrentDispatch(null);
     setGeneratedPrompt(promptText);
     try {
       await navigator.clipboard.writeText(promptText);
-      showToast(
-        target === 'new'
-          ? 'คัดลอก Prompt แล้ว (เปิดผ่าน Side Pane เพื่อรัน Background อัตโนมัติ)'
-          : 'คัดลอก Prompt แล้ว'
-      );
+      showToast('คัดลอก Prompt แล้ว (เปิดผ่าน Side Pane เพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ)');
     } catch {
       showToast('สร้าง Prompt พร้อมแล้ว');
     }
@@ -687,11 +723,76 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     );
     if (next?.transcriptionJob?.status === 'ready_for_agent' && next.transcriptionJob.agentPrompt) {
       await dispatchPrompt(next.transcriptionJob.agentPrompt, 'วิเคราะห์และสรุปด้วย Antigravity Native', {
-        target: 'new',
+        target: 'current',
         meeting,
       });
     } else if (next) {
       showToast(forceRetranscribe ? 'กำลังถอดเสียงใหม่ทั้งหมด...' : 'กำลังถอดเสียง...');
+    }
+  };
+
+  const handleCancelTranscription = async (meeting: MeetingItem) => {
+    if (!bridge.cancelTranscription) return;
+    const next = await runAction('cancel_transcribe', () =>
+      bridge.cancelTranscription!({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+      })
+    );
+    if (next) {
+      showToast('ยกเลิกการถอดเสียงแล้ว');
+    }
+  };
+
+  const handleCancelBgJob = async () => {
+    const job = effectiveBgAgentJob;
+    if (!job) return;
+    if (job.target === 'current') {
+      snapshotSeqRef.current += 1;
+      setBgAgentJob(null);
+      showToast('หยุดติดตามแล้ว — หาก Agent ยังทำงานในแชท สามารถกดหยุดได้ที่หน้าต่างแชท');
+      return;
+    }
+    const seq = ++snapshotSeqRef.current;
+    setBusyAction('cancel_bg_job');
+    setErrorMsg(null);
+    try {
+      if (bridge.cancelBackgroundJob) {
+        const res = await bridge.cancelBackgroundJob({
+          projectPath: snapshot?.projectPath,
+          meetingId: job.meetingId,
+          conversationId: job.conversationId,
+        });
+        setBgAgentJob(null);
+        if (snapshotSeqRef.current === seq) {
+          applySnapshot(res.snapshot);
+        }
+        if (res.deletedConversation) {
+          showToast('ยกเลิกการวิเคราะห์และลบแชท Background แล้ว');
+        } else {
+          showToast(
+            'หยุดติดตามแล้ว — หากแชท Background ยังทำงานอยู่ สามารถกดหยุดเองได้ที่แถบซ้าย'
+          );
+        }
+      } else {
+        setBgAgentJob(null);
+        if (snapshot?.backgroundAgentJob && bridge.dismissBackgroundJob) {
+          const next = await bridge.dismissBackgroundJob({
+            projectPath: snapshot?.projectPath,
+            meetingId: job.meetingId,
+          });
+          if (snapshotSeqRef.current === seq) {
+            applySnapshot(next);
+          }
+        }
+        showToast(
+          'หยุดติดตามแล้ว — หากแชท Background ยังทำงานอยู่ สามารถกดหยุดเองได้ที่แถบซ้าย'
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -709,7 +810,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         action,
         template: summaryTemplate,
       });
-      await dispatchPrompt(built.prompt, label, { target: 'new', meeting });
+      await dispatchPrompt(built.prompt, label, { target: 'current', meeting });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1334,6 +1435,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                     onToggleReanalyze={() => setShowReanalyze((v) => !v)}
                     onExcludeMicChange={setExcludeMicOnTranscribe}
                     onStartTranscription={(m, force) => void handleStartTranscription(m, force)}
+                    onCancelTranscription={(m) => void handleCancelTranscription(m)}
                     onBuildPrompt={(m, action, label) => void handleBuildPrompt(m, action, label)}
                     onDismissBgJob={() => {
                       const targetId = effectiveBgAgentJob?.meetingId;
@@ -1350,6 +1452,18 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                           });
                       }
                     }}
+                    onCancelBgJob={() => void handleCancelBgJob()}
+                    onRetryInBackground={
+                      failedCurrentDispatch && failedCurrentDispatch.meeting.id === selected.id
+                        ? () => {
+                            const pending = failedCurrentDispatch;
+                            void dispatchPrompt(pending.prompt, pending.label, {
+                              target: 'new',
+                              meeting: pending.meeting,
+                            });
+                          }
+                        : undefined
+                    }
                     onJumpToTimestamp={handleJumpToTimestamp}
                     onCopyText={handleCopyText}
                     onExportPdf={(m, includeTx) => void handleExportPdf(m, includeTx)}

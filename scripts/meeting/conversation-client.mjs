@@ -113,3 +113,20 @@ export async function getConversationStatus(conversationId, options = {}) {
     updateTime: conv.state?.updateTime || null,
   };
 }
+
+export async function deleteConversation(conversationId, options = {}) {
+  const cleanId = String(conversationId || '').trim();
+  if (!cleanId) {
+    throw new Error('conversationId is required');
+  }
+
+  await postConversationRpc(
+    'DeleteConversation',
+    { conversationId: cleanId },
+    { timeoutMs: 5000, ...options }
+  );
+  return {
+    deleted: true,
+    conversationId: cleanId,
+  };
+}

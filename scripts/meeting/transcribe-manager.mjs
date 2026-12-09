@@ -19,6 +19,45 @@ import {
 const BLANK_HALLUCINATION_RE =
   /^(\[BLANK_AUDIO\]|\(music\)|\[music\]|\[silence\]|\(silence\)|\[inaudible\]|\.\.\.|thank you\.?)$/i;
 
+export class TranscriptionCancelledError extends Error {
+  constructor(message = 'Transcription cancelled by user') {
+    super(message);
+    this.name = 'TranscriptionCancelledError';
+    this.code = 'TRANSCRIPTION_CANCELLED';
+  }
+}
+
+function isCancelledError(err) {
+  return Boolean(
+    err &&
+      (err instanceof TranscriptionCancelledError ||
+        err.code === 'TRANSCRIPTION_CANCELLED' ||
+        err.name === 'AbortError')
+  );
+}
+
+function terminateChildProcess(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return null;
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // ignore already-exited process
+  }
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }, 1500);
+  if (typeof killTimer.unref === 'function') {
+    killTimer.unref();
+  }
+  return killTimer;
+}
+
 export function parseWhisperJsonFile(jsonPath, { speakerKey = 'Speaker', offsetSec = 0 } = {}) {
   const raw = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
   const entries = Array.isArray(raw.transcription) ? raw.transcription : [];
@@ -56,8 +95,13 @@ function parseTimestampToSec(ts) {
   return Number(clean) || 0;
 }
 
-function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix }) {
+function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix, signal, onSpawn }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new TranscriptionCancelledError());
+      return;
+    }
+
     const args = [
       '-m',
       modelPath,
@@ -71,23 +115,85 @@ function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix }) 
       '--no-prints',
     ];
     const proc = spawn(whisperBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (typeof onSpawn === 'function') {
+      onSpawn(proc);
+    }
+
     let stderr = '';
+    let killTimer = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) {
+        reject(err);
+      } else {
+        resolve(value);
+      }
+    };
+
+    const onAbort = () => {
+      killTimer = terminateChildProcess(proc);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     proc.stderr.on('data', (d) => {
       stderr += d.toString('utf-8');
     });
-    proc.on('error', (err) => reject(err));
-    proc.on('close', (code) => {
-      const jsonFile = `${outPrefix}.json`;
-      if (code !== 0 || !fs.existsSync(jsonFile)) {
-        reject(new Error(`whisper-cli failed (code ${code}): ${stderr.trim() || 'no JSON output produced'}`));
+    proc.on('error', (err) => {
+      if (signal?.aborted) {
+        finish(new TranscriptionCancelledError());
         return;
       }
-      resolve(jsonFile);
+      finish(err);
+    });
+    proc.on('exit', () => {
+      if (signal?.aborted) {
+        finish(new TranscriptionCancelledError());
+      }
+    });
+    proc.on('close', (code) => {
+      if (signal?.aborted) {
+        finish(new TranscriptionCancelledError());
+        return;
+      }
+      const jsonFile = `${outPrefix}.json`;
+      if (code !== 0 || !fs.existsSync(jsonFile)) {
+        finish(new Error(`whisper-cli failed (code ${code}): ${stderr.trim() || 'no JSON output produced'}`));
+        return;
+      }
+      finish(null, jsonFile);
     });
   });
 }
 
-async function transcribeChunkWithGemini({ apiKey, model, filePath, language, offsetSec }) {
+async function transcribeChunkWithGemini({
+  apiKey,
+  model,
+  filePath,
+  language,
+  offsetSec,
+  signal,
+  fetchImpl = fetch,
+}) {
+  if (signal?.aborted) {
+    throw new TranscriptionCancelledError();
+  }
   const ext = path.extname(filePath).toLowerCase();
   const mimeMap = {
     '.m4a': 'audio/mp4',
@@ -117,30 +223,46 @@ async function transcribeChunkWithGemini({ apiKey, model, filePath, language, of
     'Do not wrap in markdown code fences.',
   ].join('\n');
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            { text: prompt },
-            { inline_data: { mime_type: mimeType, data: b64 } },
-          ],
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inline_data: { mime_type: mimeType, data: b64 } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
         },
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
+      }),
+    });
+  } catch (err) {
+    if (signal?.aborted || isCancelledError(err)) {
+      throw new TranscriptionCancelledError();
+    }
+    throw err;
+  }
+
+  if (signal?.aborted) {
+    throw new TranscriptionCancelledError();
+  }
 
   if (!res.ok) {
     const errBody = await res.text();
     throw new Error(`Gemini API error (${res.status}): ${errBody.slice(0, 300)}`);
   }
   const data = await res.json();
+  if (signal?.aborted) {
+    throw new TranscriptionCancelledError();
+  }
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
   const parsed = JSON.parse(cleaned);
@@ -274,13 +396,94 @@ export function buildAgentSummaryPrompt({
 }
 
 export class TranscribeManager {
-  constructor(pluginDataDir) {
+  constructor(pluginDataDir, options = {}) {
     this.pluginDataDir = pluginDataDir;
+    this.fetchImpl = options.fetchImpl || fetch;
     this.jobs = new Map();
+    this.activeControls = new Map();
   }
 
   getJob(meetingId) {
     return this.jobs.get(meetingId) || null;
+  }
+
+  cancelTranscription({ projectPath, meetingId } = {}) {
+    if (!meetingId) {
+      return { cancelled: false, wasRunning: false, engine: null };
+    }
+    const control = this.activeControls.get(meetingId);
+    const job = this.jobs.get(meetingId);
+
+    if (control) {
+      control.cancelled = true;
+      this.activeControls.delete(meetingId);
+      if (this.jobs.get(meetingId) === control.job) {
+        this.jobs.delete(meetingId);
+      }
+      try {
+        control.controller.abort();
+      } catch {
+        // ignore
+      }
+      if (control.activeProc) {
+        terminateChildProcess(control.activeProc);
+      }
+
+      const targetProject = projectPath || control.projectPath;
+      const restoreStatus =
+        control.prevStatus === 'summarized' || control.prevStatus === 'transcribed'
+          ? control.prevStatus
+          : 'recorded';
+      if (targetProject) {
+        try {
+          updateMeetingMeta(targetProject, meetingId, {
+            status: restoreStatus,
+            analysisEngine: control.prevAnalysisEngine ?? null,
+            lastError: null,
+          });
+        } catch {
+          // ignore if meeting folder was already deleted
+        }
+      }
+
+      return {
+        cancelled: true,
+        wasRunning: true,
+        engine: control.job.engine,
+      };
+    }
+
+    if (job) {
+      this.jobs.delete(meetingId);
+      return {
+        cancelled: true,
+        wasRunning: false,
+        engine: job.engine,
+      };
+    }
+
+    // Defensive recovery if metadata remained in 'transcribing' without an active in-memory job
+    if (projectPath) {
+      try {
+        const meeting = getMeeting(projectPath, meetingId, { includeContent: false });
+        if (meeting && meeting.status === 'transcribing') {
+          const fallbackStatus = meeting.hasSummary
+            ? 'summarized'
+            : meeting.hasTranscript
+              ? 'transcribed'
+              : 'recorded';
+          updateMeetingMeta(projectPath, meetingId, {
+            status: fallbackStatus,
+            lastError: null,
+          });
+          return { cancelled: true, wasRunning: false, engine: meeting.analysisEngine || null };
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return { cancelled: false, wasRunning: false, engine: null };
   }
 
   async startTranscription({
@@ -360,10 +563,27 @@ export class TranscribeManager {
         error: null,
         updatedAt: new Date().toISOString(),
       };
-      this.jobs.set(meetingId, job);
       const prevStatus = meeting.status;
+      const prevAnalysisEngine = meeting.analysisEngine ?? null;
+      const control = {
+        controller: new AbortController(),
+        job,
+        projectPath,
+        prevStatus,
+        prevAnalysisEngine,
+        activeProc: null,
+        cancelled: false,
+      };
+      this.jobs.set(meetingId, job);
+      this.activeControls.set(meetingId, control);
       if (prevStatus !== 'summarized') {
-        updateMeetingMeta(projectPath, meetingId, { status: 'transcribing', analysisEngine: 'local_whisper' });
+        updateMeetingMeta(projectPath, meetingId, {
+          status: 'transcribing',
+          analysisEngine: 'local_whisper',
+          lastError: null,
+        });
+      } else {
+        updateMeetingMeta(projectPath, meetingId, { lastError: null });
       }
 
       // Run asynchronously so MCP call returns immediately and UI polls progress
@@ -378,6 +598,7 @@ export class TranscribeManager {
         modelPath,
         language: lang,
         job,
+        control,
       }).catch(() => {
         // Error recorded inside job
       });
@@ -405,10 +626,27 @@ export class TranscribeManager {
         error: null,
         updatedAt: new Date().toISOString(),
       };
-      this.jobs.set(meetingId, job);
       const prevStatus = meeting.status;
+      const prevAnalysisEngine = meeting.analysisEngine ?? null;
+      const control = {
+        controller: new AbortController(),
+        job,
+        projectPath,
+        prevStatus,
+        prevAnalysisEngine,
+        activeProc: null,
+        cancelled: false,
+      };
+      this.jobs.set(meetingId, job);
+      this.activeControls.set(meetingId, control);
       if (prevStatus !== 'summarized') {
-        updateMeetingMeta(projectPath, meetingId, { status: 'transcribing', analysisEngine: 'gemini_api' });
+        updateMeetingMeta(projectPath, meetingId, {
+          status: 'transcribing',
+          analysisEngine: 'gemini_api',
+          lastError: null,
+        });
+      } else {
+        updateMeetingMeta(projectPath, meetingId, { lastError: null });
       }
 
       this._runGeminiJob({
@@ -422,6 +660,7 @@ export class TranscribeManager {
         model: config.geminiModel || 'gemini-2.5-flash',
         language: lang,
         job,
+        control,
       }).catch(() => {
         // Error recorded inside job
       });
@@ -443,8 +682,10 @@ export class TranscribeManager {
     modelPath,
     language,
     job,
+    control,
   }) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'onegeo-whisper-'));
+    const isCancelled = () => Boolean(control?.cancelled || control?.controller?.signal?.aborted);
     try {
       const tasks = [];
       const processedChunkIndices = [];
@@ -503,6 +744,7 @@ export class TranscribeManager {
       const allSegments = [];
 
       for (let i = 0; i < tasks.length; i += 1) {
+        if (isCancelled()) throw new TranscriptionCancelledError();
         const t = tasks[i];
         job.currentStep = i + 1;
         job.percent = Math.min(95, Math.round(((i + 0.2) / tasks.length) * 90) + 5);
@@ -516,7 +758,14 @@ export class TranscribeManager {
           wavPath: t.wavPath,
           language,
           outPrefix,
+          signal: control?.controller?.signal,
+          onSpawn: (proc) => {
+            if (control) control.activeProc = proc;
+          },
         });
+        if (control) control.activeProc = null;
+        if (isCancelled()) throw new TranscriptionCancelledError();
+
         const segs = parseWhisperJsonFile(jsonFile, {
           speakerKey: t.speakerKey,
           offsetSec: t.offsetSec,
@@ -528,6 +777,8 @@ export class TranscribeManager {
         allSegments.push(...segs);
       }
 
+      if (isCancelled()) throw new TranscriptionCancelledError();
+
       allSegments.sort((a, b) => (a.sessionIndex - b.sessionIndex) || (a.startSec - b.startSec));
       const updated = saveTranscript(projectPath, meeting.id, {
         engine: 'local_whisper',
@@ -536,6 +787,8 @@ export class TranscribeManager {
         append: incremental,
         chunkIndices: processedChunkIndices,
       });
+
+      if (isCancelled()) throw new TranscriptionCancelledError();
 
       job.status = 'completed';
       job.percent = 100;
@@ -549,6 +802,12 @@ export class TranscribeManager {
       });
       job.updatedAt = new Date().toISOString();
     } catch (err) {
+      if (isCancelled() || isCancelledError(err)) {
+        if (this.jobs.get(meeting.id) === job) {
+          this.jobs.delete(meeting.id);
+        }
+        return;
+      }
       job.status = 'error';
       job.error = err.message;
       job.message = `ถอดเสียงไม่สำเร็จ: ${err.message}`;
@@ -562,6 +821,12 @@ export class TranscribeManager {
         // ignore
       }
     } finally {
+      if (control) {
+        control.activeProc = null;
+        if (this.activeControls.get(meeting.id) === control) {
+          this.activeControls.delete(meeting.id);
+        }
+      }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
@@ -577,7 +842,9 @@ export class TranscribeManager {
     model,
     language,
     job,
+    control,
   }) {
+    const isCancelled = () => Boolean(control?.cancelled || control?.controller?.signal?.aborted);
     try {
       const resolveGeminiFile = (c) =>
         excludeMic
@@ -596,6 +863,7 @@ export class TranscribeManager {
       const processedChunkIndices = [];
 
       for (let i = 0; i < chunks.length; i += 1) {
+        if (isCancelled()) throw new TranscriptionCancelledError();
         const chunk = chunks[i];
         const sessionIndex = chunk.sessionIndex || 1;
         const fileName = resolveGeminiFile(chunk);
@@ -612,15 +880,20 @@ export class TranscribeManager {
             filePath,
             language,
             offsetSec: Number(chunk.startSec) || 0,
+            signal: control?.controller?.signal,
+            fetchImpl: this.fetchImpl,
           })
         ).map((seg) => ({
           ...seg,
           sessionIndex,
           chunkIndex: chunk.chunkIndex,
         }));
+        if (isCancelled()) throw new TranscriptionCancelledError();
         allSegments.push(...segs);
         processedChunkIndices.push(chunk.chunkIndex);
       }
+
+      if (isCancelled()) throw new TranscriptionCancelledError();
 
       allSegments.sort((a, b) => (a.sessionIndex - b.sessionIndex) || (a.startSec - b.startSec));
       const updated = saveTranscript(projectPath, meeting.id, {
@@ -630,6 +903,8 @@ export class TranscribeManager {
         append: incremental,
         chunkIndices: processedChunkIndices,
       });
+
+      if (isCancelled()) throw new TranscriptionCancelledError();
 
       job.status = 'completed';
       job.percent = 100;
@@ -643,6 +918,12 @@ export class TranscribeManager {
       });
       job.updatedAt = new Date().toISOString();
     } catch (err) {
+      if (isCancelled() || isCancelledError(err)) {
+        if (this.jobs.get(meeting.id) === job) {
+          this.jobs.delete(meeting.id);
+        }
+        return;
+      }
       job.status = 'error';
       job.error = err.message;
       job.message = `ถอดเสียงผ่าน Gemini API ไม่สำเร็จ: ${err.message}`;
@@ -654,6 +935,10 @@ export class TranscribeManager {
         });
       } catch {
         // ignore
+      }
+    } finally {
+      if (control && this.activeControls.get(meeting.id) === control) {
+        this.activeControls.delete(meeting.id);
       }
     }
   }

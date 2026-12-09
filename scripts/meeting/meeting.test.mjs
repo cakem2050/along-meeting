@@ -971,3 +971,275 @@ test('ConversationService background dispatch, antigravityModel config, and GetC
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('Cancelling local_whisper kills child process and performs clean rollback without partial transcript or error', async () => {
+  const projectDir = makeTempDir('meeting-cancel-whisper-proj-');
+  const dataDir = makeTempDir('meeting-cancel-whisper-data-');
+  const binDir = makeTempDir('meeting-cancel-whisper-bin-');
+  try {
+    const fakeWhisper = path.join(binDir, 'fake-whisper-cli');
+    const fakeModel = path.join(binDir, 'fake-model.bin');
+    const pidFile = path.join(binDir, 'whisper.pid');
+    fs.writeFileSync(fakeModel, '');
+    fs.truncateSync(fakeModel, 11 * 1024 * 1024);
+    fs.writeFileSync(
+      fakeWhisper,
+      `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+      { mode: 0o755 }
+    );
+
+    saveMeetingConfig(dataDir, {
+      whisperBinaryPath: fakeWhisper,
+      whisperModelPath: fakeModel,
+    });
+
+    const svc = new MeetingService(dataDir);
+    const wavB64 = makeTinyWavBuffer(200).toString('base64');
+    const imported = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wavB64,
+      fileName: 'long-call.wav',
+      title: 'Cancel Whisper Test',
+    });
+    const meetingId = imported.structuredContent.selectedMeeting.id;
+
+    const started = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'local_whisper',
+    });
+    assert.equal(started.structuredContent.transcriptionJob.status, 'running');
+    assert.equal(started.structuredContent.selectedMeeting.status, 'transcribing');
+
+    // Wait until fake whisper process has spawned and written its PID
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(fs.existsSync(pidFile), 'Expected fake whisper-cli to spawn');
+    const spawnedPid = Number(fs.readFileSync(pidFile, 'utf-8').trim());
+    assert.ok(Number.isFinite(spawnedPid) && spawnedPid > 0);
+
+    const cancelled = await svc.handleToolCall('app_meeting_cancel_transcription', {
+      projectPath: projectDir,
+      meetingId,
+    });
+    assert.equal(cancelled.structuredContent.transcriptionJob, null);
+    assert.equal(cancelled.structuredContent.selectedMeeting.status, 'recorded');
+    assert.equal(cancelled.structuredContent.selectedMeeting.hasTranscript, false);
+    assert.equal(cancelled.structuredContent.selectedMeeting.lastError, null);
+
+    // Give process a brief moment to terminate and verify clean rollback persists
+    await new Promise((r) => setTimeout(r, 250));
+    let alive = false;
+    try {
+      process.kill(spawnedPid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, 'Expected spawned whisper-cli process to be terminated');
+    assert.equal(svc.transcriber.getJob(meetingId), null);
+
+    const after = getMeeting(projectDir, meetingId, { includeContent: true });
+    assert.equal(after.status, 'recorded');
+    assert.equal(after.hasTranscript, false);
+    assert.equal(after.lastError, null);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('Cancelling gemini_api aborts in-flight fetch on chunk 2 and discards partial chunk 1 segments', async () => {
+  const projectDir = makeTempDir('meeting-cancel-gemini-proj-');
+  const dataDir = makeTempDir('meeting-cancel-gemini-data-');
+  try {
+    saveMeetingConfig(dataDir, {
+      geminiApiKey: 'AIzaSyFakeTestKeyForCancel123',
+      geminiModel: 'gemini-2.5-flash',
+    });
+
+    let callCount = 0;
+    let chunk2Aborted = false;
+    let resolveChunk2Started;
+    const chunk2Started = new Promise((resolve) => {
+      resolveChunk2Started = resolve;
+    });
+
+    const mockFetch = async (_url, init) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        segments: [{ startSec: 0, endSec: 5, speakerKey: 'Speaker 1', text: 'Chunk 1 partial' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      resolveChunk2Started();
+      return new Promise((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          chunk2Aborted = true;
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+          return;
+        }
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            chunk2Aborted = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+    };
+
+    const svc = new MeetingService(dataDir, { fetchImpl: mockFetch });
+    const wavB64 = makeTinyWavBuffer(200).toString('base64');
+    const r1 = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wavB64,
+      fileName: 'part-1.wav',
+      title: 'Cancel Gemini Multi-Chunk',
+    });
+    const meetingId = r1.structuredContent.selectedMeeting.id;
+    await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      meetingId,
+      base64Data: wavB64,
+      fileName: 'part-2.wav',
+    });
+
+    const started = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'gemini_api',
+    });
+    assert.equal(started.structuredContent.transcriptionJob.status, 'running');
+
+    // Wait until chunk 1 finished and chunk 2 fetch is in-flight
+    await chunk2Started;
+
+    const cancelled = await svc.handleToolCall('app_meeting_cancel_transcription', {
+      projectPath: projectDir,
+      meetingId,
+    });
+    assert.equal(chunk2Aborted, true, 'Expected in-flight Gemini fetch signal to abort');
+    assert.equal(cancelled.structuredContent.transcriptionJob, null);
+    assert.equal(cancelled.structuredContent.selectedMeeting.status, 'recorded');
+    assert.equal(cancelled.structuredContent.selectedMeeting.hasTranscript, false);
+    assert.equal(cancelled.structuredContent.selectedMeeting.lastError, null);
+
+    // Wait a tick to ensure background async handler does not save partial segments
+    await new Promise((r) => setTimeout(r, 50));
+    const after = getMeeting(projectDir, meetingId, { includeContent: true });
+    assert.equal(after.hasTranscript, false);
+    assert.equal(after.status, 'recorded');
+    assert.equal(after.lastError, null);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('app_meeting_cancel_bg_job stops tracking and calls DeleteConversation when ready (and falls back cleanly when unavailable)', async () => {
+  const projectDir = makeTempDir('meeting-cancel-bg-proj-');
+  const dataDir = makeTempDir('meeting-cancel-bg-data-');
+  try {
+    const deletedIds = [];
+    const mockFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url.endsWith('/CreateConversation')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversation: {
+              id: 'conv-cancel-1',
+              annotations: { title: body.title },
+              state: { runState: 'RUN_STATE_RUNNING' },
+            },
+          }),
+        };
+      }
+      if (url.endsWith('/DeleteConversation')) {
+        deletedIds.push(body.conversationId);
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const svc = new MeetingService(dataDir, {
+      conversationEnv: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      },
+      fetchImpl: mockFetch,
+    });
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Cancel BG Agent Test',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Analyze audio',
+    });
+
+    const cancelRes = await svc.handleToolCall('app_meeting_cancel_bg_job', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(cancelRes.structuredContent.ok, true);
+    assert.equal(cancelRes.structuredContent.cancelled, true);
+    assert.equal(cancelRes.structuredContent.deletedConversation, true);
+    assert.deepEqual(deletedIds, ['conv-cancel-1']);
+    assert.equal(cancelRes.structuredContent.snapshot.backgroundAgentJob, null);
+
+    // Also works when conversationId is passed directly from Side Pane sendChatPrompt
+    const sidePaneCancel = await svc.handleToolCall('app_meeting_cancel_bg_job', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      conversationId: 'conv-sidepane-2',
+    });
+    assert.equal(sidePaneCancel.structuredContent.deletedConversation, true);
+    assert.deepEqual(deletedIds, ['conv-cancel-1', 'conv-sidepane-2']);
+
+    // Offline fallback when ConversationService is not configured
+    const offlineSvc = new MeetingService(dataDir, { conversationEnv: {} });
+    const offlineCancel = await offlineSvc.handleToolCall('app_meeting_cancel_bg_job', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      conversationId: 'conv-offline-3',
+    });
+    assert.equal(offlineCancel.structuredContent.ok, true);
+    assert.equal(offlineCancel.structuredContent.cancelled, true);
+    assert.equal(offlineCancel.structuredContent.deletedConversation, false);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

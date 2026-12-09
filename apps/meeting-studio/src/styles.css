@@ -1419,6 +1419,40 @@ textarea {
   gap: 8px;
 }
 
+.ms-progress-label {
+  min-width: 0;
+  flex: 1;
+}
+
+.ms-progress-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ms-cancel-link-btn {
+  flex-shrink: 0;
+  color: var(--ms-ink-2);
+}
+
+.ms-cancel-link-btn:hover:not(:disabled) {
+  color: var(--ms-danger, #dc2626);
+}
+
+.ms-cancel-link-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ms-progress-standalone {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: var(--ms-r-panel);
+  border: 1px solid var(--ms-hairline-strong);
+  background: var(--ms-surface);
+}
+
 .ms-bg-agent-copy {
   display: inline-flex;
   align-items: center;
@@ -2145,6 +2179,14 @@ textarea {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ms-prompt-preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .ms-prompt-preview-title {

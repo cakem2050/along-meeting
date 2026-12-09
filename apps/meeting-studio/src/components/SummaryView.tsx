@@ -22,6 +22,7 @@ export interface BgAgentJobState {
   title?: string;
   baselineSummaryUpdatedAt: string | null;
   conversationId?: string;
+  target?: 'current' | 'new';
   startedAt: number;
   status?: 'running' | 'stopped';
   error?: string | null;
@@ -46,12 +47,15 @@ export interface SummaryViewProps {
   onToggleReanalyze: () => void;
   onExcludeMicChange: (next: boolean) => void;
   onStartTranscription: (meeting: MeetingItem, forceRetranscribe: boolean) => void;
+  onCancelTranscription?: (meeting: MeetingItem) => void;
   onBuildPrompt: (
     meeting: MeetingItem,
     action: 'summarize' | 'native_analyze',
     label: string
   ) => void;
   onDismissBgJob: () => void;
+  onCancelBgJob?: () => void;
+  onRetryInBackground?: () => void;
   onJumpToTimestamp: (seconds: number) => void;
   onCopyText: (text: string, toastMessage: string) => void;
   onExportPdf?: (meeting: MeetingItem, includeTranscript: boolean) => void;
@@ -114,8 +118,11 @@ export function SummaryView({
   onToggleReanalyze,
   onExcludeMicChange,
   onStartTranscription,
+  onCancelTranscription,
   onBuildPrompt,
   onDismissBgJob,
+  onCancelBgJob,
+  onRetryInBackground,
   onJumpToTimestamp,
   onCopyText,
   onExportPdf,
@@ -205,15 +212,40 @@ export function SummaryView({
     })
     .join('\n');
 
-  const renderProgress = () => {
+  const progressInsideActionBar = meeting.hasSummary && (meeting.hasPendingAudio || showReanalyze);
+  const progressInsideEmptyStage = !meeting.summaryMarkdown;
+  const showStandaloneProgress =
+    Boolean(activeJob && activeJob.status === 'running') &&
+    !progressInsideActionBar &&
+    !progressInsideEmptyStage;
+
+  const renderProgress = (standalone = false) => {
     if (!activeJob || (isBgForThisMeeting && activeJob.status === 'ready_for_agent')) {
       return null;
     }
+    const isRunningJob = activeJob.status === 'running';
+    const isCancelling = busyAction === 'cancel_transcribe';
     return (
-      <div className="ms-progress">
+      <div
+        className={`ms-progress ${standalone ? 'ms-progress-standalone' : ''}`}
+        role="status"
+        aria-label="สถานะการถอดเสียง"
+      >
         <div className="ms-progress-head">
-          <span>{activeJob.message}</span>
-          <span className="ms-ts">{activeJob.percent}%</span>
+          <span className="ms-progress-label">{activeJob.message}</span>
+          <span className="ms-progress-head-right">
+            <span className="ms-ts">{activeJob.percent}%</span>
+            {isRunningJob && onCancelTranscription && (
+              <button
+                type="button"
+                className="ms-link-btn ms-cancel-link-btn"
+                disabled={isCancelling}
+                onClick={() => onCancelTranscription(meeting)}
+              >
+                {isCancelling ? 'กำลังยกเลิก...' : 'ยกเลิก'}
+              </button>
+            )}
+          </span>
         </div>
         <div className="ms-progress-track">
           <div className="ms-progress-fill" style={{ width: `${activeJob.percent}%` }} />
@@ -516,13 +548,16 @@ export function SummaryView({
           {showGlobalSidebarHint && (
             <p className="ms-sidebar-hint" role="note">
               เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ — กดปุ่มเพื่อคัดลอก Prompt
-              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อรัน Background อัตโนมัติ
+              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ
             </p>
           )}
 
           {renderProgress()}
         </section>
       )}
+
+      {/* Standalone running transcription progress (remains visible even when re-analyze panel is collapsed) */}
+      {showStandaloneProgress && renderProgress(true)}
 
       {/* Background Agent Status */}
       {isBgForThisMeeting && bgAgentJob && (
@@ -551,13 +586,20 @@ export function SummaryView({
               <span className="ms-bg-agent-copy">
                 <span className="ms-status-dot live" aria-hidden="true" />
                 <span>
-                  {bgAgentJob.title
-                    ? `กำลังวิเคราะห์และสรุปในแชท "${bgAgentJob.title}" — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ`
-                    : 'กำลังวิเคราะห์และสรุปใน Background — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'}
+                  {bgAgentJob.target === 'current'
+                    ? 'กำลังวิเคราะห์และสรุปในแชทปัจจุบัน — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'
+                    : bgAgentJob.title
+                      ? `กำลังวิเคราะห์และสรุปในแชท "${bgAgentJob.title}" — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ`
+                      : 'กำลังวิเคราะห์และสรุปใน Background — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'}
                 </span>
               </span>
-              <button type="button" className="ms-link-btn" onClick={onDismissBgJob}>
-                ซ่อน
+              <button
+                type="button"
+                className="ms-link-btn ms-cancel-link-btn"
+                disabled={busyAction === 'cancel_bg_job'}
+                onClick={onCancelBgJob || onDismissBgJob}
+              >
+                {busyAction === 'cancel_bg_job' ? 'กำลังยกเลิก...' : 'ยกเลิก'}
               </button>
             </div>
             <div className="ms-progress-track">
@@ -635,7 +677,7 @@ export function SummaryView({
           {showGlobalSidebarHint && (
             <p className="ms-sidebar-hint ms-sidebar-hint-centered" role="note">
               เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ — กดปุ่มเพื่อคัดลอก Prompt
-              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อรัน Background อัตโนมัติ
+              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ
             </p>
           )}
 
@@ -733,14 +775,26 @@ export function SummaryView({
         <div className="ms-prompt-preview">
           <div className="ms-prompt-preview-head">
             <span className="ms-prompt-preview-title">Prompt สำหรับ Agent</span>
-            <button
-              type="button"
-              className="ms-btn sm"
-              onClick={() => handleCopy('prompt', generatedPrompt, 'คัดลอกแล้ว')}
-            >
-              {copiedKey === 'prompt' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-              {copiedKey === 'prompt' ? 'คัดลอกแล้ว' : 'คัดลอก'}
-            </button>
+            <div className="ms-prompt-preview-actions">
+              {onRetryInBackground && (
+                <button
+                  type="button"
+                  className="ms-btn sm primary"
+                  disabled={Boolean(busyAction)}
+                  onClick={onRetryInBackground}
+                >
+                  ลองส่งเข้าแชทใหม่ (Background)
+                </button>
+              )}
+              <button
+                type="button"
+                className="ms-btn sm"
+                onClick={() => handleCopy('prompt', generatedPrompt, 'คัดลอกแล้ว')}
+              >
+                {copiedKey === 'prompt' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                {copiedKey === 'prompt' ? 'คัดลอกแล้ว' : 'คัดลอก'}
+              </button>
+            </div>
           </div>
           <pre className="ms-prompt-pre">{generatedPrompt}</pre>
         </div>

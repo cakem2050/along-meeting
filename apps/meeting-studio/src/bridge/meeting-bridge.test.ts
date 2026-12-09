@@ -46,15 +46,21 @@ describe('createMeetingBridge.sendChatPrompt', () => {
     });
   });
 
-  it('returns ok: false when host returns isError or throws', async () => {
-    const errApp = makeHostApp(async () => ({ isError: true }));
+  it('returns ok: false with diagnostic error details when host returns isError or throws', async () => {
+    const errApp = makeHostApp(async () => ({ isError: true, message: 'conversation busy' }));
     const errBridge = createMeetingBridge(errApp, true);
-    expect(await errBridge.sendChatPrompt('fail', { target: 'new' })).toEqual({ ok: false });
+    const errRes = await errBridge.sendChatPrompt('fail', { target: 'new' });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.error).toContain('target=new');
+    expect(errRes.error).toContain('conversation busy');
 
     const throwApp = makeHostApp(async () => {
       throw new Error('disconnected');
     });
     const throwBridge = createMeetingBridge(throwApp, true);
-    expect(await throwBridge.sendChatPrompt('boom', { target: 'new' })).toEqual({ ok: false });
+    const throwRes = await throwBridge.sendChatPrompt('boom', { target: 'current' });
+    expect(throwRes.ok).toBe(false);
+    expect(throwRes.error).toContain('target=current');
+    expect(throwRes.error).toContain('disconnected');
   });
 });

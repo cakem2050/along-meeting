@@ -43,6 +43,7 @@ import {
 } from './transcribe-manager.mjs';
 import {
   createBackgroundConversation,
+  deleteConversation,
   getConversationStatus,
   isConversationServiceConfigured,
 } from './conversation-client.mjs';
@@ -342,6 +343,19 @@ export function buildMeetingToolDefinitions() {
       _meta: { ui: { visibility: ['app'] } },
     },
     {
+      name: 'app_meeting_cancel_transcription',
+      description: 'App-only tool to cancel an in-progress Local Offline Whisper or Gemini API transcription job and roll back cleanly.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+        },
+        required: ['meetingId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
       name: 'app_meeting_build_prompt',
       description: 'App-only tool to build a ready-to-send Agent prompt for summarization or native audio analysis.',
       inputSchema: {
@@ -545,7 +559,22 @@ export function buildMeetingToolDefinitions() {
       inputSchema: {
         type: 'object',
         properties: {
+          projectPath: { type: 'string' },
           meetingId: { type: 'string' },
+        },
+        required: ['meetingId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_cancel_bg_job',
+      description: 'App-only tool to cancel a running Antigravity background agent job by stopping tracking and attempting DeleteConversation when ConversationService is available.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+          conversationId: { type: 'string' },
         },
         required: ['meetingId'],
       },
@@ -561,10 +590,10 @@ const BG_JOB_TIMEOUT_MS = 10 * 60 * 1000;
 export class MeetingService {
   constructor(pluginDataDir, options = {}) {
     this.pluginDataDir = pluginDataDir;
-    this.recorder = new RecorderManager(pluginDataDir);
-    this.transcriber = new TranscribeManager(pluginDataDir);
     this.conversationEnv = options.conversationEnv || process.env;
     this.fetchImpl = options.fetchImpl || fetch;
+    this.recorder = new RecorderManager(pluginDataDir);
+    this.transcriber = new TranscribeManager(pluginDataDir, { fetchImpl: this.fetchImpl });
     this.bgJobs = new Map();
     this.lastProjectPath = null;
     this._pdfBrowserCache = undefined;
@@ -1030,6 +1059,24 @@ export class MeetingService {
       };
     }
 
+    if (toolName === 'app_meeting_cancel_transcription') {
+      const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const res = this.transcriber.cancelTranscription({
+        projectPath,
+        meetingId: toolArgs.meetingId,
+      });
+      const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.cancelled ? 'Transcription cancelled.' : 'No active transcription to cancel.',
+          },
+        ],
+        structuredContent: snapshot,
+      };
+    }
+
     if (toolName === 'app_meeting_build_prompt') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       const meeting = getMeeting(projectPath, toolArgs.meetingId, { includeContent: true });
@@ -1075,6 +1122,7 @@ export class MeetingService {
 
     if (toolName === 'app_meeting_delete_audio') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
       const res = deleteMeetingAudio(projectPath, toolArgs.meetingId);
       const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
       return {
@@ -1085,6 +1133,10 @@ export class MeetingService {
 
     if (toolName === 'app_meeting_delete') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
+      if (toolArgs.meetingId) {
+        this.bgJobs.delete(toolArgs.meetingId);
+      }
       deleteMeeting(projectPath, toolArgs.meetingId);
       const snapshot = this.buildSnapshot({ projectPath });
       return {
@@ -1317,6 +1369,59 @@ export class MeetingService {
       return {
         content: [{ type: 'text', text: 'Dismissed background job status' }],
         structuredContent: snapshot,
+      };
+    }
+
+    if (toolName === 'app_meeting_cancel_bg_job') {
+      const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const existing = toolArgs.meetingId ? this.bgJobs.get(toolArgs.meetingId) : null;
+      const targetConvId =
+        (typeof toolArgs.conversationId === 'string' && toolArgs.conversationId.trim()) ||
+        existing?.conversationId ||
+        '';
+
+      if (toolArgs.meetingId) {
+        this.bgJobs.delete(toolArgs.meetingId);
+        if (this.transcriber.getJob(toolArgs.meetingId)?.engine === 'antigravity_native') {
+          this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
+        }
+      }
+
+      let deletedConversation = false;
+      let deleteError = null;
+      if (targetConvId && isConversationServiceConfigured(this.conversationEnv)) {
+        try {
+          await deleteConversation(targetConvId, {
+            env: this.conversationEnv,
+            fetchImpl: this.fetchImpl,
+          });
+          deletedConversation = true;
+        } catch (err) {
+          deleteError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const snapshot = this.buildSnapshot({
+        projectPath,
+        meetingId: toolArgs.meetingId,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: deletedConversation
+              ? `Cancelled background job and deleted conversation ${targetConvId}`
+              : 'Cancelled background job tracking',
+          },
+        ],
+        structuredContent: {
+          ok: true,
+          cancelled: true,
+          deletedConversation,
+          conversationId: targetConvId || null,
+          deleteError,
+          snapshot,
+        },
       };
     }
 

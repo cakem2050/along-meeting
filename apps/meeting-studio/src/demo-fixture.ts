@@ -412,6 +412,21 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
       return state;
     },
     startTranscription: async () => state,
+    cancelTranscription: async () => {
+      state = { ...state, transcriptionJob: null };
+      return state;
+    },
+    cancelBackgroundJob: async ({ conversationId }) => {
+      state = { ...state, backgroundAgentJob: null };
+      return {
+        ok: true,
+        cancelled: true,
+        deletedConversation: Boolean(conversationId),
+        conversationId: conversationId || null,
+        deleteError: null,
+        snapshot: state,
+      };
+    },
     buildPrompt: async ({ action, meetingId }) => ({
       action,
       meetingId,

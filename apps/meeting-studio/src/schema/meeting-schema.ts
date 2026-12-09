@@ -281,6 +281,15 @@ export const PickLogoResultSchema = z.object({
   message: z.string().nullable(),
 });
 
+export const CancelBgJobResultSchema = z.object({
+  ok: z.boolean(),
+  cancelled: z.boolean(),
+  deletedConversation: z.boolean(),
+  conversationId: z.string().nullable().optional(),
+  deleteError: z.string().nullable().optional(),
+  snapshot: MeetingSnapshotSchema,
+});
+
 export type MeetingSession = z.infer<typeof MeetingSessionSchema>;
 export type AudioChunk = z.infer<typeof AudioChunkSchema>;
 export type Bookmark = z.infer<typeof BookmarkSchema>;
@@ -299,3 +308,4 @@ export type BuiltPrompt = z.infer<typeof BuiltPromptSchema>;
 export type AudioPlayback = z.infer<typeof AudioPlaybackSchema>;
 export type ExportPdfResult = z.infer<typeof ExportPdfResultSchema>;
 export type PickLogoResult = z.infer<typeof PickLogoResultSchema>;
+export type CancelBgJobResult = z.infer<typeof CancelBgJobResultSchema>;
