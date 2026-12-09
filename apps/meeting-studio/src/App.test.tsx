@@ -1,0 +1,959 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import App from './App';
+import type { MeetingBridge } from './bridge/meeting-bridge';
+import { buildDemoSnapshot } from './demo-fixture';
+import type { MeetingSnapshot } from './schema/meeting-schema';
+
+function makeMockBridge(snap: MeetingSnapshot): MeetingBridge {
+  return {
+    fetchSnapshot: vi.fn().mockResolvedValue(snap),
+    startRecording: vi.fn().mockResolvedValue(snap),
+    setMicMuted: vi.fn().mockResolvedValue(snap),
+    pauseRecording: vi.fn().mockResolvedValue(snap),
+    resumeRecording: vi.fn().mockResolvedValue(snap),
+    stopRecording: vi.fn().mockResolvedValue(snap),
+    importAudio: vi.fn().mockResolvedValue(snap),
+    addBookmark: vi.fn().mockResolvedValue(snap),
+    deleteBookmark: vi.fn().mockResolvedValue(snap),
+    updateMeta: vi.fn().mockResolvedValue(snap),
+    startTranscription: vi.fn().mockResolvedValue(snap),
+    buildPrompt: vi.fn().mockResolvedValue({
+      action: 'summarize',
+      meetingId: snap.selectedMeeting?.id || 'empty',
+      prompt: 'Summarize meeting transcript',
+    }),
+    readAudio: vi.fn().mockResolvedValue({
+      fileName: 'chunk-001-mix.m4a',
+      mimeType: 'audio/mp4',
+      sizeBytes: 1024,
+      dataUrl: 'data:audio/mp4;base64,AAAA',
+    }),
+    deleteAudio: vi.fn().mockResolvedValue(snap),
+    deleteMeeting: vi.fn().mockResolvedValue(snap),
+    updateConfig: vi.fn().mockResolvedValue(snap),
+    permissions: vi.fn().mockResolvedValue(snap),
+    pickFolder: vi.fn().mockResolvedValue({ status: 'cancelled', path: null, message: null }),
+    browseDirs: vi.fn().mockResolvedValue({
+      ok: true,
+      currentPath: snap.projectPath,
+      parentPath: '/Users/sukapat/Documents/Jobs',
+      breadcrumbs: [
+        { label: '/', path: '/' },
+        { label: 'Jobs', path: '/Users/sukapat/Documents/Jobs' },
+      ],
+      shortcuts: [{ id: 'home', label: 'Home', path: '/Users/sukapat' }],
+      entries: [
+        {
+          name: 'along-meeting',
+          path: '/Users/sukapat/Documents/Jobs/along-meeting',
+          isHidden: false,
+          isCurrentProject: false,
+          hasMeetings: true,
+          meetingCount: 2,
+        },
+      ],
+      truncated: false,
+      currentMeetingCount: snap.meetings.length,
+      errorMessage: null,
+    }),
+    manageProjects: vi.fn().mockResolvedValue(snap),
+    revealFolder: vi.fn().mockResolvedValue({
+      ok: true,
+      openedPath: snap.projectPath,
+      message: null,
+    }),
+    canSendMessage: vi.fn().mockReturnValue(true),
+    sendChatPrompt: vi.fn().mockImplementation(async (_text, opts?: { target?: 'current' | 'new' }) =>
+      opts?.target === 'new' ? { ok: true, conversationId: 'conv-bg-1' } : { ok: true }
+    ),
+  };
+}
+
+describe('Along Meeting UI (Distilled Editorial)', () => {
+  it('renders editorial summary and action items without handoff footer', () => {
+    const snap = buildDemoSnapshot('default');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    expect(screen.getByText('Along Meeting')).toBeInTheDocument();
+    expect(screen.getAllByText(/Sprint 14 Planning/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/ออกแบบ OpenAPI 3.1/).length).toBeGreaterThan(0);
+    expect(screen.queryByText('ส่งต่อ (พรีวิวก่อนบันทึกจริง)')).not.toBeInTheDocument();
+    expect(screen.queryByText('สร้าง Task ใน PM / ClickUp')).not.toBeInTheDocument();
+  });
+
+  it('switches cleanly between Transcript dialogue timeline and Bookmarks tabs', () => {
+    const snap = buildDemoSnapshot('default');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: /โน้ต/i }));
+    expect(screen.getByText(/ยืนยันใช้ GeoJSON RFC 7946/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /บทสนทนา/i }));
+    expect(screen.getByText(/สวัสดีครับ วันนี้สรุป Scope ของ Sprint 14/)).toBeInTheDocument();
+  });
+
+  it('renders inline sticky live recording strip and open scratchpad when recording', () => {
+    const snap = buildDemoSnapshot('recording');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    expect(screen.getByRole('region', { name: 'แผงควบคุมการอัดเสียง' })).toBeInTheDocument();
+    expect(screen.getByText('หยุด')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/พิมพ์โน้ตสำคัญ/)).toBeInTheDocument();
+  });
+
+  it('renders inline record strip and drag-and-drop audio zone on empty workspace', () => {
+    const snap = buildDemoSnapshot('empty');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    expect(screen.getByRole('region', { name: 'เริ่มบันทึกหรือนำเข้าเสียง' })).toBeInTheDocument();
+    expect(screen.getByText(/ลากไฟล์เสียง/)).toBeInTheDocument();
+  });
+
+  it('renames meeting inline on review screen via click + Enter, and cancels on Escape or empty input', async () => {
+    const snap = buildDemoSnapshot('default');
+    const updatedSnap: MeetingSnapshot = {
+      ...snap,
+      meetings: snap.meetings.map((m, idx) =>
+        idx === 0 ? { ...m, title: 'Sprint 14 Final Review' } : m
+      ),
+      selectedMeeting: snap.selectedMeeting
+        ? { ...snap.selectedMeeting, title: 'Sprint 14 Final Review' }
+        : null,
+    };
+    const bridge = makeMockBridge(snap);
+    bridge.updateMeta = vi.fn().mockResolvedValue(updatedSnap);
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Click heading button -> cancel with Escape (should not call updateMeta)
+    const editBtn = screen.getByRole('button', { name: /แก้ไขชื่อการประชุม/ });
+    fireEvent.click(editBtn);
+    const inputEsc = screen.getByRole('textbox', { name: 'แก้ไขชื่อการประชุม' });
+    fireEvent.change(inputEsc, { target: { value: 'Unsaved Draft' } });
+    fireEvent.keyDown(inputEsc, { key: 'Escape' });
+    expect(bridge.updateMeta).not.toHaveBeenCalled();
+
+    // Click heading button -> blank input + blur (should revert without calling updateMeta)
+    fireEvent.click(screen.getByRole('button', { name: /แก้ไขชื่อการประชุม/ }));
+    const inputBlank = screen.getByRole('textbox', { name: 'แก้ไขชื่อการประชุม' });
+    fireEvent.change(inputBlank, { target: { value: '   ' } });
+    fireEvent.blur(inputBlank);
+    expect(bridge.updateMeta).not.toHaveBeenCalled();
+
+    // Click heading button -> type new title + Enter (should save and update UI)
+    fireEvent.click(screen.getByRole('button', { name: /แก้ไขชื่อการประชุม/ }));
+    const inputSave = screen.getByRole('textbox', { name: 'แก้ไขชื่อการประชุม' });
+    fireEvent.change(inputSave, { target: { value: '  Sprint 14 Final Review  ' } });
+    fireEvent.keyDown(inputSave, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting?.id,
+        title: 'Sprint 14 Final Review',
+      });
+    });
+    expect(screen.getAllByText('Sprint 14 Final Review').length).toBeGreaterThan(0);
+    expect(screen.getByText('เปลี่ยนชื่อการประชุมแล้ว')).toBeInTheDocument();
+  });
+
+  it('renames active recording title inline on live recording screen via blur', async () => {
+    const snap = buildDemoSnapshot('recording');
+    const updatedSnap: MeetingSnapshot = {
+      ...snap,
+      recording: { ...snap.recording, title: 'Live Discovery — อัปเดตชื่อ' },
+    };
+    const bridge = makeMockBridge(snap);
+    bridge.updateMeta = vi.fn().mockResolvedValue(updatedSnap);
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    const editBtn = screen.getByRole('button', { name: /แก้ไขชื่อการประชุม/ });
+    fireEvent.click(editBtn);
+    const input = screen.getByRole('textbox', { name: 'แก้ไขชื่อการประชุม' });
+    fireEvent.change(input, { target: { value: 'Live Discovery — อัปเดตชื่อ' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.recording.meetingId,
+        title: 'Live Discovery — อัปเดตชื่อ',
+      });
+    });
+    expect(screen.getByText('Live Discovery — อัปเดตชื่อ')).toBeInTheDocument();
+  });
+
+  it('opens append-recording prep mode for Round 2, allows cancelling, and starts recording with existing meetingId', async () => {
+    const snap = buildDemoSnapshot('default');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Enter append-recording prep mode from Meeting Review
+    fireEvent.click(screen.getByRole('button', { name: 'อัดเสียงเพิ่ม' }));
+    expect(screen.getByText('อัดเสียงเพิ่ม · รอบที่ 2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'เริ่มอัดรอบที่ 2' })).toBeInTheDocument();
+
+    // Cancel returns to Meeting Review
+    fireEvent.click(screen.getByRole('button', { name: 'กลับไปหน้าประชุม' }));
+    expect(screen.getByRole('tab', { name: 'สรุปประชุม' })).toBeInTheDocument();
+
+    // Enter again, change source to mic, and start Round 2 recording
+    fireEvent.click(screen.getByRole('button', { name: 'อัดเสียงเพิ่ม' }));
+    fireEvent.change(screen.getByLabelText('แหล่งเสียง'), { target: { value: 'mic' } });
+    fireEvent.click(screen.getByRole('button', { name: 'เริ่มอัดรอบที่ 2' }));
+
+    await waitFor(() => {
+      expect(bridge.startRecording).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: snap.selectedMeeting?.id,
+          source: 'mic',
+        })
+      );
+    });
+  });
+
+  it('renders round dividers in Transcript & Audio tabs, incremental CTA, stale summary banner, and audio-tab import append', async () => {
+    const base = buildDemoSnapshot('default');
+    const baseSelected = base.selectedMeeting!;
+    const multiMeeting = {
+      ...baseSelected,
+      sessions: [
+        ...baseSelected.sessions,
+        {
+          sessionIndex: 2,
+          source: 'mic',
+          recordedAt: '2026-12-03T14:30:00.000Z',
+          durationSec: 180,
+        },
+      ],
+      chunks: [
+        ...baseSelected.chunks,
+        {
+          chunkIndex: 2,
+          sessionIndex: 2,
+          recordedAt: '2026-12-03T14:30:00.000Z',
+          startSec: 0,
+          endSec: 180,
+          durationSec: 180,
+          mixFile: 'chunk-002-mix.m4a',
+          mixExists: true,
+        },
+      ],
+      untranscribedChunkIndices: [2],
+      untranscribedChunkCount: 1,
+      hasPendingAudio: true,
+      summaryStale: true,
+      transcriptSegments: [
+        ...(baseSelected.transcriptSegments || []),
+        {
+          sessionIndex: 2,
+          chunkIndex: 2,
+          startSec: 5,
+          endSec: 20,
+          speakerKey: 'Me',
+          text: 'อัปเดตเพิ่มเติมในรอบที่สองเรื่องประสิทธิภาพ API',
+        },
+      ],
+    };
+
+    const pendingSnap: MeetingSnapshot = {
+      ...base,
+      meetings: [multiMeeting, ...base.meetings.slice(1)],
+      selectedMeeting: multiMeeting,
+    };
+    const bridge = makeMockBridge(pendingSnap);
+    const { rerender } = render(<App initialSnapshot={pendingSnap} injectedBridge={bridge} />);
+
+    // Summary tab shows incremental transcribe CTA when hasPendingAudio is true
+    expect(screen.getByText(/มีเสียงบันทึกรอบใหม่ที่ยังไม่ได้ถอดเสียง/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'ถอดเสียงรอบใหม่ (1)' }));
+    await waitFor(() => {
+      expect(bridge.startTranscription).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: multiMeeting.id,
+        })
+      );
+    });
+
+    // Transcript tab shows round dividers รอบที่ 1 and รอบที่ 2
+    fireEvent.click(screen.getByRole('tab', { name: /บทสนทนา/i }));
+    expect(screen.getByText('รอบที่ 1')).toBeInTheDocument();
+    expect(screen.getByText('รอบที่ 2')).toBeInTheDocument();
+    expect(screen.getByText(/อัปเดตเพิ่มเติมในรอบที่สอง/)).toBeInTheDocument();
+
+    // Audio tab groups chunks by round and supports path import into the same meeting
+    fireEvent.click(screen.getByRole('tab', { name: /ไฟล์เสียง/i }));
+    expect(screen.getByText('รอบที่ 1')).toBeInTheDocument();
+    expect(screen.getByText('รอบที่ 2')).toBeInTheDocument();
+    expect(screen.getByText('รอถอดเสียง')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Path' }));
+    const pathInput = screen.getByLabelText('Path ไฟล์เสียงเพิ่มเติม');
+    fireEvent.change(pathInput, { target: { value: '/tmp/part3.m4a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'นำเข้า' }));
+    await waitFor(() => {
+      expect(bridge.importAudio).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: multiMeeting.id,
+          sourceFilePath: '/tmp/part3.m4a',
+        })
+      );
+    });
+
+    // Once transcribed (hasPendingAudio = false, summaryStale = true), Summary tab shows stale banner
+    const staleSnap: MeetingSnapshot = {
+      ...pendingSnap,
+      selectedMeeting: {
+        ...multiMeeting,
+        untranscribedChunkIndices: [],
+        untranscribedChunkCount: 0,
+        hasPendingAudio: false,
+        summaryStale: true,
+      },
+    };
+    rerender(<App initialSnapshot={staleSnap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'สรุปประชุม' }));
+    expect(screen.getByText(/มีบทสนทนารอบใหม่เพิ่มเข้ามา/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'อัปเดตสรุปประชุม' }));
+    await waitFor(() => {
+      expect(bridge.buildPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: multiMeeting.id,
+          action: 'summarize',
+        })
+      );
+    });
+  });
+
+  it('supports startMicMuted toggle before recording, live mic mute toggle during recording, and excludeMic during re-transcription', async () => {
+    // 1. Pre-recording startMicMuted switch on empty workspace
+    const emptySnap = buildDemoSnapshot('empty');
+    const emptyBridge = makeMockBridge(emptySnap);
+    const { unmount } = render(<App initialSnapshot={emptySnap} injectedBridge={emptyBridge} />);
+
+    const startMutedSwitch = screen.getByRole('switch', { name: 'เริ่มแบบปิดไมค์ไว้ก่อน' });
+    fireEvent.click(startMutedSwitch);
+    expect(startMutedSwitch).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'อัดเสียงประชุม' }));
+    await waitFor(() => {
+      expect(emptyBridge.startRecording).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'both',
+          startMicMuted: true,
+        })
+      );
+    });
+    unmount();
+
+    // 2. Live recording mute button toggles bridge.setMicMuted
+    const recSnap = buildDemoSnapshot('recording');
+    const recMutedSnap: MeetingSnapshot = {
+      ...recSnap,
+      recording: { ...recSnap.recording, micMuted: true, micLevel: 0, micDb: -90 },
+    };
+    const recBridge = makeMockBridge(recSnap);
+    recBridge.setMicMuted = vi.fn().mockResolvedValue(recMutedSnap);
+    const recRender = render(<App initialSnapshot={recSnap} injectedBridge={recBridge} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'ปิดไมค์' }));
+    await waitFor(() => {
+      expect(recBridge.setMicMuted).toHaveBeenCalledWith(true);
+    });
+    expect(screen.getByRole('button', { name: 'ไมค์ปิดอยู่' })).toBeInTheDocument();
+    expect(screen.getByText(/Mic ปิดอยู่/)).toBeInTheDocument();
+    recRender.unmount();
+
+    // 3. Re-transcribe with excludeMic checked
+    const reviewSnap = buildDemoSnapshot('default');
+    const reviewBridge = makeMockBridge(reviewSnap);
+    render(<App initialSnapshot={reviewSnap} injectedBridge={reviewBridge} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'วิเคราะห์ / สรุปใหม่' }));
+    const excludeMicCheckbox = screen.getByLabelText('ไม่รวมเสียงไมค์ (ใช้เฉพาะเสียงระบบ)');
+    fireEvent.click(excludeMicCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'ถอดเสียงใหม่ทั้งหมดทุกรอบ' }));
+    await waitFor(() => {
+      expect(reviewBridge.startTranscription).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: reviewSnap.selectedMeeting?.id,
+          forceRetranscribe: true,
+          excludeMic: true,
+        })
+      );
+    });
+  });
+
+  it('opens Project Switcher popover, switches recent projects, supports pin/remove, native fallback, and recording guard', async () => {
+    const snap = buildDemoSnapshot('default');
+    snap.recentProjects = [
+      ...snap.recentProjects,
+      {
+        path: '/Users/sukapat/Documents/Jobs/deleted-project',
+        name: 'deleted-project',
+        lastOpenedAt: '2026-12-01T10:00:00.000Z',
+        pinned: false,
+        exists: false,
+        meetingCount: 0,
+        isCurrent: false,
+      },
+    ];
+    const bridge = makeMockBridge(snap);
+    bridge.pickFolder = vi.fn().mockResolvedValue({
+      status: 'unsupported',
+      path: null,
+      message: 'Finder unavailable',
+    });
+
+    const firstRender = render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Open Project Switcher pill
+    fireEvent.click(screen.getByRole('button', { name: /เปลี่ยนโปรเจกต์/ }));
+    expect(screen.getByRole('dialog', { name: 'สลับโปรเจกต์และเปิดโฟลเดอร์' })).toBeInTheDocument();
+    expect(screen.getByText('ไม่พบโฟลเดอร์')).toBeInTheDocument();
+
+    // Pin a recent project
+    fireEvent.click(screen.getByRole('button', { name: 'ปักหมุด along-meeting' }));
+    await waitFor(() => {
+      expect(bridge.manageProjects).toHaveBeenCalledWith({
+        action: 'pin',
+        projectPath: '/Users/sukapat/Documents/Jobs/along-meeting',
+        activeProjectPath: snap.projectPath,
+      });
+    });
+
+    // Click "เปิดโฟลเดอร์…" -> unsupported falls back to in-app directory browser
+    fireEvent.click(screen.getByRole('button', { name: /เปิดโฟลเดอร์/ }));
+    await waitFor(() => {
+      expect(bridge.pickFolder).toHaveBeenCalled();
+      expect(bridge.browseDirs).toHaveBeenCalled();
+    });
+    expect(screen.getByRole('button', { name: /เลือกโฟลเดอร์นี้/ })).toBeInTheDocument();
+    firstRender.unmount();
+
+    // Recording guard shows notice and disables folder picker while recording
+    const recSnap = buildDemoSnapshot('recording');
+    const recBridge = makeMockBridge(recSnap);
+    render(<App initialSnapshot={recSnap} injectedBridge={recBridge} />);
+    fireEvent.click(screen.getByRole('button', { name: /เปลี่ยนโปรเจกต์/ }));
+    expect(screen.getByText(/กำลังอัดเสียงอยู่ — หยุดการอัดก่อนเปลี่ยนโปรเจกต์/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /เปิดโฟลเดอร์/ })).toBeDisabled();
+  });
+
+  it('runs Antigravity Native "วิเคราะห์และสรุป" in a background conversation, hides raw prompt box, and auto-polls until summary updates', async () => {
+    const base = buildDemoSnapshot('default');
+    const pendingMeeting = {
+      ...base.selectedMeeting!,
+      hasSummary: false,
+      summaryMarkdown: '',
+      summaryUpdatedAt: null,
+      hasTranscript: false,
+      transcriptMarkdown: '',
+    };
+    const snap: MeetingSnapshot = {
+      ...base,
+      config: { ...base.config, defaultEngine: 'antigravity_native' },
+      meetings: [pendingMeeting, ...base.meetings.slice(1)],
+      selectedMeeting: pendingMeeting,
+    };
+    const readySnap: MeetingSnapshot = {
+      ...snap,
+      transcriptionJob: {
+        meetingId: pendingMeeting.id,
+        engine: 'antigravity_native',
+        status: 'ready_for_agent',
+        percent: 100,
+        message: 'พร้อมส่งไฟล์เสียงให้ Antigravity Agent',
+        agentPrompt: 'Analyze audio and summarize in background',
+      },
+    };
+    const finishedMeeting = {
+      ...pendingMeeting,
+      hasSummary: true,
+      summaryMarkdown: '# สรุปจาก Background Agent\n\n- อนุมัติแผนใหม่เรียบร้อย',
+      summaryUpdatedAt: '2026-12-04T21:10:00.000Z',
+      hasTranscript: true,
+    };
+    const finishedSnap: MeetingSnapshot = {
+      ...snap,
+      meetings: [finishedMeeting, ...base.meetings.slice(1)],
+      selectedMeeting: finishedMeeting,
+      transcriptionJob: null,
+    };
+
+    const bridge = makeMockBridge(snap);
+    bridge.startTranscription = vi.fn().mockResolvedValue(readySnap);
+    bridge.fetchSnapshot = vi.fn().mockResolvedValue(finishedSnap);
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Select a different template before clicking วิเคราะห์และสรุป
+    fireEvent.change(screen.getByLabelText('Template สรุปประชุม'), {
+      target: { value: 'tech_review' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'วิเคราะห์และสรุป' }));
+
+    await waitFor(() => {
+      expect(bridge.startTranscription).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: pendingMeeting.id,
+          engine: 'antigravity_native',
+          template: 'tech_review',
+        })
+      );
+      expect(bridge.sendChatPrompt).toHaveBeenCalledWith(
+        'Analyze audio and summarize in background',
+        { target: 'new' }
+      );
+    });
+
+    // Raw prompt preview should NOT clutter the view when background dispatch succeeded
+    expect(screen.queryByText('Prompt สำหรับ Agent')).not.toBeInTheDocument();
+
+    // Background polling should eventually pick up the saved summary and clear the banner
+    await waitFor(
+      () => {
+        expect(bridge.fetchSnapshot).toHaveBeenCalled();
+        expect(screen.getByText(/อนุมัติแผนใหม่เรียบร้อย/)).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
+    expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+  });
+
+  it('dispatches "สรุปประชุม" to background conversation and falls back cleanly in Global View when message capability is absent', async () => {
+    const base = buildDemoSnapshot('default');
+    const transcriptOnly = {
+      ...base.selectedMeeting!,
+      hasSummary: false,
+      summaryMarkdown: '',
+      summaryUpdatedAt: null,
+      hasTranscript: true,
+      hasPendingAudio: false,
+    };
+    const snap: MeetingSnapshot = {
+      ...base,
+      config: { ...base.config, defaultEngine: 'local_whisper' },
+      meetings: [transcriptOnly, ...base.meetings.slice(1)],
+      selectedMeeting: transcriptOnly,
+    };
+    const bridge = makeMockBridge(snap);
+    bridge.buildPrompt = vi.fn().mockResolvedValue({
+      action: 'summarize',
+      meetingId: transcriptOnly.id,
+      prompt: 'Summarize meeting from transcript',
+    });
+
+    const first = render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
+    await waitFor(() => {
+      expect(bridge.sendChatPrompt).toHaveBeenCalledWith('Summarize meeting from transcript', {
+        target: 'new',
+      });
+    });
+    expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+    first.unmount();
+
+    // Global Sidebar View fallback (canSendMessage === false)
+    const globalBridge = makeMockBridge(snap);
+    globalBridge.canSendMessage = vi.fn().mockReturnValue(false);
+    globalBridge.buildPrompt = bridge.buildPrompt;
+
+    render(<App initialSnapshot={snap} injectedBridge={globalBridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
+    await waitFor(() => {
+      expect(screen.getByText('Prompt สำหรับ Agent')).toBeInTheDocument();
+    });
+    expect(globalBridge.sendChatPrompt).not.toHaveBeenCalled();
+    expect(screen.queryByRole('status', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+  });
+
+  it('supports Summary Utility Bar copy, interactive timestamp jump to Transcript, Action Item check toggle, and guided empty pipeline state', async () => {
+    const snap = buildDemoSnapshot('default');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Summary Utility Bar shows template & engine metadata and suppresses duplicate leading H1
+    expect(screen.getByLabelText('เครื่องมือเอกสารสรุป')).toBeInTheDocument();
+    expect(screen.queryByText(/สรุปการประชุม: Sprint 14 Planning/)).not.toBeInTheDocument();
+
+    // Checking an Action Item updates counter from "3 รายการ" to "1/3"
+    expect(screen.getByText('3 รายการ')).toBeInTheDocument();
+    const firstCheck = screen.getByRole('checkbox', {
+      name: /ออกแบบ OpenAPI 3.1 สำหรับ Layer Export/,
+    });
+    fireEvent.click(firstCheck);
+    expect(firstCheck).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('1/3')).toBeInTheDocument();
+
+    // Clicking [01:30] timestamp chip jumps to Transcript tab
+    fireEvent.click(screen.getByRole('button', { name: '01:30' }));
+    expect(screen.getByRole('tab', { name: /บทสนทนา/i })).toHaveAttribute('aria-selected', 'true');
+
+    // Switching to an unsummarized meeting (hasTranscript=true, Whisper) shows unified 1-click stage with Template & collapsed advanced settings
+    const unsummarized = snap.meetings[1];
+    bridge.fetchSnapshot = vi.fn().mockResolvedValue({
+      ...snap,
+      selectedMeeting: unsummarized,
+    });
+    fireEvent.click(screen.getByText(/Client Discovery — ระบบตรวจสอบแนวเขต/));
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole('tab', { name: 'สรุปประชุม' }));
+      expect(screen.getByRole('region', { name: 'เริ่มต้นสร้างสรุปประชุม' })).toBeInTheDocument();
+      expect(screen.getByText(/ถอดเสียงเสร็จแล้ว · พร้อมสรุปประชุม/)).toBeInTheDocument();
+      expect(screen.getByLabelText('Template สรุปประชุม')).toBeInTheDocument();
+      expect(screen.queryByRole('radiogroup', { name: 'โหมดถอดเสียง' })).not.toBeInTheDocument();
+    });
+
+    // Expanding "ตั้งค่าเพิ่มเติม" reveals engine switcher
+    fireEvent.click(screen.getByRole('button', { name: /ตั้งค่าเพิ่มเติม/ }));
+    expect(screen.getByRole('radiogroup', { name: 'โหมดถอดเสียง' })).toBeInTheDocument();
+
+    // Switching to a recorded-only meeting (hasTranscript=false, Whisper) hides Template until needed
+    const recordedOnly = snap.meetings[2];
+    bridge.fetchSnapshot = vi.fn().mockResolvedValue({
+      ...snap,
+      selectedMeeting: recordedOnly,
+    });
+    fireEvent.click(screen.getByText(/Technical Review — OpenAPI 3.1 & Auth/));
+    await waitFor(() => {
+      expect(screen.getByText(/พร้อมถอดเสียง/)).toBeInTheDocument();
+      expect(screen.queryByLabelText('Template สรุปประชุม')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'ถอดเสียง' })).toBeInTheDocument();
+    });
+  });
+
+  it('supports PDF report export with transcript toggle, quick open/reveal actions, and PDF branding in Settings', async () => {
+    const snap = buildDemoSnapshot('default');
+    const updatedSnap = buildDemoSnapshot('default');
+    if (updatedSnap.selectedMeeting) {
+      updatedSnap.selectedMeeting = {
+        ...updatedSnap.selectedMeeting,
+        hasPdfReport: true,
+        pdfReportPath: '/tmp/along-meeting-test/docs/meetings/2026-04-08-sprint-planning-a1b2c3/report.pdf',
+        pdfReportUpdatedAt: '2026-12-04T10:05:00.000Z',
+        pdfReportIncludesTranscript: true,
+      };
+    }
+
+    const exportPdf = vi.fn().mockResolvedValue({
+      pdfPath: '/tmp/along-meeting-test/docs/meetings/2026-04-08-sprint-planning-a1b2c3/report.pdf',
+      sizeBytes: 42000,
+      updatedAt: '2026-12-04T10:05:00.000Z',
+      includeTranscript: true,
+      browserName: 'Google Chrome',
+      snapshot: updatedSnap,
+    });
+    const openPdf = vi.fn().mockResolvedValue({
+      ok: true,
+      openedPath: '/tmp/along-meeting-test/docs/meetings/2026-04-08-sprint-planning-a1b2c3/report.pdf',
+      message: null,
+    });
+    const bridge = makeMockBridge(snap);
+    bridge.exportPdf = exportPdf;
+    bridge.openPdf = openPdf;
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /ส่งออก PDF/ })).toBeInTheDocument();
+    });
+
+    // Toggle "แนบ Transcript" and click Export PDF
+    const txCheckbox = screen.getByLabelText('แนบ Transcript');
+    fireEvent.click(txCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: /ส่งออก PDF/ }));
+
+    await waitFor(() => {
+      expect(exportPdf).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting!.id,
+        includeTranscript: true,
+      });
+      expect(screen.getByRole('button', { name: /เปิด PDF/ })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /แสดงใน Finder/ })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /เปิด PDF/ }));
+    fireEvent.click(screen.getByRole('button', { name: /แสดงใน Finder/ }));
+    await waitFor(() => {
+      expect(openPdf).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting!.id,
+        mode: 'open',
+      });
+      expect(openPdf).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting!.id,
+        mode: 'reveal',
+      });
+    });
+
+    // Open SettingsModal and update PDF branding
+    fireEvent.click(screen.getByRole('button', { name: 'ตั้งค่า' }));
+    const orgInput = await screen.findByLabelText(/รายงาน PDF — ชื่อองค์กร/);
+    fireEvent.change(orgInput, { target: { value: 'One Geo Survey' } });
+    fireEvent.change(screen.getByLabelText(/ข้อความท้ายกระดาษ PDF/), {
+      target: { value: 'Confidential' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }));
+
+    await waitFor(() => {
+      expect(bridge.updateConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pdfOrgName: 'One Geo Survey',
+          pdfFooterText: 'Confidential',
+        })
+      );
+    });
+  });
+
+  it('optimistically flips pause/resume buttons immediately and rolls back on failure', async () => {
+    const snap = buildDemoSnapshot('recording');
+    const pausedSnap: MeetingSnapshot = {
+      ...snap,
+      recording: { ...snap.recording, state: 'paused' },
+    };
+
+    let resolvePause!: (v: MeetingSnapshot) => void;
+    let rejectResume!: (err: Error) => void;
+
+    const bridge = makeMockBridge(snap);
+    bridge.pauseRecording = vi.fn(
+      () =>
+        new Promise<MeetingSnapshot>((resolve) => {
+          resolvePause = resolve;
+        })
+    );
+    bridge.resumeRecording = vi.fn(
+      () =>
+        new Promise<MeetingSnapshot>((_resolve, reject) => {
+          rejectResume = reject;
+        })
+    );
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Click Pause -> UI flips immediately to Resume ("อัดต่อ") BEFORE promise resolves
+    fireEvent.click(screen.getByRole('button', { name: 'พัก' }));
+    expect(screen.getByRole('button', { name: 'อัดต่อ' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'อัดต่อ' })).not.toBeDisabled();
+
+    resolvePause(pausedSnap);
+    await waitFor(() => {
+      expect(bridge.pauseRecording).toHaveBeenCalledTimes(1);
+    });
+
+    // Click Resume -> UI flips immediately to Pause ("พัก"), then rolls back when rejected
+    fireEvent.click(screen.getByRole('button', { name: 'อัดต่อ' }));
+    expect(screen.getByRole('button', { name: 'พัก' })).toBeInTheDocument();
+
+    rejectResume(new Error('Resume failed'));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'อัดต่อ' })).toBeInTheDocument();
+      expect(screen.getByText('Resume failed')).toBeInTheDocument();
+    });
+  });
+
+  it('shows proactive fallback hint in Global View when ConversationService is unavailable, and dispatches via ConversationService when ready', async () => {
+    const base = buildDemoSnapshot('default');
+    const unsummarized = base.meetings[1];
+    const snapUnavailable: MeetingSnapshot = {
+      ...base,
+      environment: { ...base.environment, conversationServiceReady: false },
+      selectedMeeting: unsummarized,
+    };
+
+    // 1. Side Pane (canSendMessage === true): NO fallback note
+    const sidePaneBridge = makeMockBridge(snapUnavailable);
+    const sideView = render(<App initialSnapshot={snapUnavailable} injectedBridge={sidePaneBridge} />);
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+    sideView.unmount();
+
+    // 2. Global Sidebar View without ConversationService: shows proactive inline note BEFORE clicking
+    const globalUnavailableBridge = makeMockBridge(snapUnavailable);
+    globalUnavailableBridge.canSendMessage = vi.fn().mockReturnValue(false);
+    const globalUnavailableView = render(
+      <App initialSnapshot={snapUnavailable} injectedBridge={globalUnavailableBridge} />
+    );
+    expect(screen.getByRole('note')).toHaveTextContent(/เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ/);
+    globalUnavailableView.unmount();
+
+    // 3. Global Sidebar View WITH ConversationService ready: no fallback note, dispatches background chat, and surfaces stopped status
+    const snapReady: MeetingSnapshot = {
+      ...base,
+      environment: { ...base.environment, conversationServiceReady: true },
+      config: { ...base.config, antigravityModel: 'pro' },
+      selectedMeeting: unsummarized,
+    };
+    const globalReadyBridge = makeMockBridge(snapReady);
+    globalReadyBridge.canSendMessage = vi.fn().mockReturnValue(false);
+    globalReadyBridge.dispatchBackground = vi.fn().mockResolvedValue({
+      ok: true,
+      conversationId: 'conv-sidebar-1',
+      title: `สรุปประชุม: ${unsummarized.title}`,
+      runState: 'RUN_STATE_RUNNING',
+    });
+    globalReadyBridge.dismissBackgroundJob = vi.fn().mockResolvedValue(snapReady);
+
+    render(<App initialSnapshot={snapReady} injectedBridge={globalReadyBridge} />);
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
+    await waitFor(() => {
+      expect(globalReadyBridge.dispatchBackground).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: unsummarized.id,
+          title: `สรุปประชุม: ${unsummarized.title}`,
+        })
+      );
+    });
+    expect(globalReadyBridge.sendChatPrompt).not.toHaveBeenCalled();
+    expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toHaveTextContent(
+      `สรุปประชุม: ${unsummarized.title}`
+    );
+
+    // Settings modal supports switching antigravityModel to flash
+    fireEvent.click(screen.getByRole('button', { name: 'ตั้งค่า' }));
+    const modelSelect = await screen.findByLabelText(/โมเดล Antigravity/);
+    fireEvent.change(modelSelect, { target: { value: 'flash' } });
+    fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }));
+    await waitFor(() => {
+      expect(globalReadyBridge.updateConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ antigravityModel: 'flash' })
+      );
+    });
+  });
+
+  it('displays stopped Background Agent alert when server reports RUN_STATE_IDLE failure and dismisses cleanly', async () => {
+    const base = buildDemoSnapshot('default');
+    const unsummarized = base.meetings[1];
+    const snapStopped: MeetingSnapshot = {
+      ...base,
+      environment: { ...base.environment, conversationServiceReady: true },
+      selectedMeeting: unsummarized,
+      backgroundAgentJob: {
+        meetingId: unsummarized.id,
+        conversationId: 'conv-stopped-1',
+        title: `สรุปประชุม: ${unsummarized.title}`,
+        label: 'สรุปประชุม',
+        baselineSummaryUpdatedAt: null,
+        startedAt: Date.now() - 15_000,
+        status: 'stopped',
+        runState: 'RUN_STATE_IDLE',
+        error: `แชท Background "สรุปประชุม: ${unsummarized.title}" หยุดทำงานโดยยังไม่ได้บันทึกสรุป`,
+      },
+    };
+    const snapCleared: MeetingSnapshot = {
+      ...snapStopped,
+      backgroundAgentJob: null,
+    };
+    const bridge = makeMockBridge(snapStopped);
+    bridge.dismissBackgroundJob = vi.fn().mockResolvedValue(snapCleared);
+
+    render(<App initialSnapshot={snapStopped} injectedBridge={bridge} />);
+    const alert = screen.getByRole('alert', { name: 'สถานะ Background Agent' });
+    expect(alert).toHaveTextContent(/หยุดทำงานโดยยังไม่ได้บันทึกสรุป/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'ซ่อน' }));
+    await waitFor(() => {
+      expect(bridge.dismissBackgroundJob).toHaveBeenCalledWith({
+        projectPath: snapStopped.projectPath,
+        meetingId: unsummarized.id,
+      });
+      expect(screen.queryByRole('alert', { name: 'สถานะ Background Agent' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('plays continuously from a selected chunk in the Audio tab through subsequent chunks', async () => {
+    const playSpy = vi
+      .spyOn(window.HTMLMediaElement.prototype, 'play')
+      .mockImplementation(() => Promise.resolve());
+    const pauseSpy = vi
+      .spyOn(window.HTMLMediaElement.prototype, 'pause')
+      .mockImplementation(() => undefined);
+    const loadSpy = vi
+      .spyOn(window.HTMLMediaElement.prototype, 'load')
+      .mockImplementation(() => undefined);
+
+    try {
+      const base = buildDemoSnapshot('default');
+      const selected = base.selectedMeeting!;
+      const multiSnap: MeetingSnapshot = {
+        ...base,
+        selectedMeeting: {
+          ...selected,
+          durationSec: 600,
+          chunks: [
+            {
+              chunkIndex: 1,
+              sessionIndex: 1,
+              startSec: 0,
+              endSec: 300,
+              durationSec: 300,
+              mixFile: 'chunk-001-mix.m4a',
+              mixExists: true,
+            },
+            {
+              chunkIndex: 2,
+              sessionIndex: 1,
+              startSec: 300,
+              endSec: 480,
+              durationSec: 180,
+              mixFile: 'chunk-002-mix.m4a',
+              mixExists: true,
+            },
+            {
+              chunkIndex: 3,
+              sessionIndex: 1,
+              startSec: 480,
+              endSec: 600,
+              durationSec: 120,
+              mixFile: 'chunk-003-mix.m4a',
+              mixExists: true,
+            },
+          ],
+        },
+      };
+      const bridge = makeMockBridge(multiSnap);
+      bridge.readAudio = vi.fn().mockImplementation(async ({ fileName }: { fileName: string }) => ({
+        fileName,
+        mimeType: 'audio/mp4',
+        sizeBytes: 1024,
+        dataUrl: 'data:audio/mp4;base64,AAAA',
+      }));
+
+      const { container } = render(<App initialSnapshot={multiSnap} injectedBridge={bridge} />);
+
+      // Open Audio tab and click Play on Chunk #2
+      fireEvent.click(screen.getByRole('tab', { name: /ไฟล์เสียง/ }));
+      const playButtons = screen.getAllByRole('button', { name: 'เล่น' });
+      expect(playButtons).toHaveLength(3);
+      fireEvent.click(playButtons[1]);
+
+      await waitFor(() => {
+        expect(bridge.readAudio).toHaveBeenCalledWith(
+          expect.objectContaining({ fileName: 'chunk-002-mix.m4a' })
+        );
+        expect(screen.getByText('Chunk 2/3')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'กำลังเล่น' })).toBeInTheDocument();
+      });
+
+      // Ending Chunk #2 automatically advances to Chunk #3
+      fireEvent.ended(container.querySelector('audio')!);
+      await waitFor(() => {
+        expect(bridge.readAudio).toHaveBeenCalledWith(
+          expect.objectContaining({ fileName: 'chunk-003-mix.m4a' })
+        );
+        expect(screen.getByText('Chunk 3/3')).toBeInTheDocument();
+      });
+    } finally {
+      playSpy.mockRestore();
+      pauseSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
+  });
+});

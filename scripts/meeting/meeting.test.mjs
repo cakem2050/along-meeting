@@ -1,0 +1,973 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  loadMeetingConfig,
+  redactMeetingConfigForUi,
+  saveMeetingConfig,
+} from './meeting-config.mjs';
+import {
+  DEFAULT_INLINE_AUDIO_MAX_BYTES,
+  addBookmark,
+  createMeetingSession,
+  deleteBookmark,
+  deleteMeeting,
+  deleteMeetingAudio,
+  ensureMeetingsGitignore,
+  formatTimestamp,
+  getMeeting,
+  getNextChunkAndSessionInfo,
+  listMeetings,
+  readMeetingAudioBase64,
+  saveSummary,
+  saveTranscript,
+  updateMeetingMeta,
+} from './meeting-store.mjs';
+import {
+  buildAgentSummaryPrompt,
+  parseWhisperJsonFile,
+} from './transcribe-manager.mjs';
+import { MeetingService } from './meeting-service.mjs';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeTinyWavBuffer(durationMs = 100, sampleRate = 16000) {
+  const numSamples = Math.floor((sampleRate * durationMs) / 1000);
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+test('formatTimestamp formats mm:ss and hh:mm:ss cleanly', () => {
+  assert.equal(formatTimestamp(0), '00:00');
+  assert.equal(formatTimestamp(65), '01:05');
+  assert.equal(formatTimestamp(3661), '01:01:01');
+});
+
+test('meeting-store creates session, manages .gitignore idempotently, bookmarks, transcript, speaker rename, summary, and cleanup', () => {
+  const projectDir = makeTempDir('meeting-proj-');
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Client Kickoff — ระบบแผนที่ GIS',
+      template: 'client_discovery',
+      source: 'both',
+      language: 'th',
+    });
+
+    assert.ok(session.id.includes('client-kickoff'));
+    assert.ok(fs.existsSync(path.join(projectDir, '.gitignore')));
+
+    // Ensure .gitignore is idempotent
+    const firstGi = fs.readFileSync(path.join(projectDir, '.gitignore'), 'utf-8');
+    assert.ok(firstGi.includes('docs/meetings/**/audio/'));
+    const secondRes = ensureMeetingsGitignore(projectDir);
+    assert.equal(secondRes.updated, false);
+
+    // Bookmarks
+    const bmRes = addBookmark(projectDir, session.id, {
+      timeSec: 125,
+      text: 'ลูกค้าต้องการ Export GeoJSON',
+      tag: 'requirement',
+    });
+    assert.equal(bmRes.bookmarks.length, 1);
+    assert.equal(bmRes.bookmark.timestamp, '02:05');
+
+    // Save transcript with dual channels
+    const afterTranscript = saveTranscript(projectDir, session.id, {
+      engine: 'local_whisper',
+      language: 'th',
+      segments: [
+        { startSec: 10, endSec: 18, speakerKey: 'Me', text: 'สวัสดีครับ เริ่มประชุมกันเลย' },
+        { startSec: 20, endSec: 32, speakerKey: 'Participant', text: 'ต้องการหน้า Dashboard แสดงแผนที่และ Export GeoJSON' },
+      ],
+    });
+    assert.equal(afterTranscript.status, 'transcribed');
+    assert.ok(afterTranscript.transcriptMarkdown.includes('Me (Mic)'));
+    assert.ok(afterTranscript.transcriptMarkdown.includes('ลูกค้าต้องการ Export GeoJSON'));
+
+    // Rename speaker and verify transcript.md re-renders
+    const afterRename = updateMeetingMeta(projectDir, session.id, {
+      speakers: { Me: 'Bank (Lead)', Participant: 'คุณสมชาย (ลูกค้า)' },
+    });
+    assert.ok(afterRename.transcriptMarkdown.includes('Bank (Lead)'));
+    assert.ok(afterRename.transcriptMarkdown.includes('คุณสมชาย (ลูกค้า)'));
+
+    // Save summary
+    const afterSummary = saveSummary(projectDir, session.id, {
+      template: 'client_discovery',
+      markdown: '# Summary\n\n- สร้างระบบ Export GeoJSON',
+      decisions: ['ใช้ GeoJSON RFC 7946'],
+      actionItems: [{ title: 'ร่าง PRD หน้าแผนที่', owner: 'Bank', priority: 'High' }],
+    });
+    assert.equal(afterSummary.status, 'summarized');
+    assert.equal(afterSummary.actionItems.length, 1);
+    assert.equal(afterSummary.decisions.length, 1);
+
+    // Rename meeting title: updates meeting.json & re-renders transcript.md, preserves id & summary.md
+    const afterTitleRename = updateMeetingMeta(projectDir, session.id, {
+      title: '  Client Kickoff v2 — แผนที่ GIS  ',
+    });
+    assert.equal(afterTitleRename.id, session.id);
+    assert.equal(afterTitleRename.title, 'Client Kickoff v2 — แผนที่ GIS');
+    assert.ok(afterTitleRename.transcriptMarkdown.startsWith('# Transcript: Client Kickoff v2 — แผนที่ GIS'));
+    assert.equal(afterTitleRename.summaryMarkdown.trim(), '# Summary\n\n- สร้างระบบ Export GeoJSON');
+
+    // Whitespace-only title is ignored and keeps previous title
+    const afterBlankTitle = updateMeetingMeta(projectDir, session.id, { title: '   ' });
+    assert.equal(afterBlankTitle.title, 'Client Kickoff v2 — แผนที่ GIS');
+
+    // Delete bookmark
+    const remainingBm = deleteBookmark(projectDir, session.id, bmRes.bookmark.id);
+    assert.equal(remainingBm.length, 0);
+
+    // Audio read (supports up to 25 MB inline playback) & delete audio only
+    assert.equal(DEFAULT_INLINE_AUDIO_MAX_BYTES, 25 * 1024 * 1024);
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-mix.wav'), makeTinyWavBuffer());
+    const audioData = readMeetingAudioBase64(projectDir, session.id, 'chunk-001-mix.wav');
+    assert.ok(audioData.dataUrl.startsWith('data:audio/wav;base64,'));
+
+    // Accepts a 7 MB audio file (above old 6 MB limit) and rejects files exceeding maxBytes
+    const sevenMbPath = path.join(session.audioDir, 'chunk-002-mic.wav');
+    fs.writeFileSync(sevenMbPath, Buffer.alloc(7 * 1024 * 1024));
+    const largeAudio = readMeetingAudioBase64(projectDir, session.id, 'chunk-002-mic.wav');
+    assert.equal(largeAudio.sizeBytes, 7 * 1024 * 1024);
+    assert.throws(
+      () => readMeetingAudioBase64(projectDir, session.id, 'chunk-002-mic.wav', 6 * 1024 * 1024),
+      /exceeds inline playback limit/
+    );
+
+    const delAudio = deleteMeetingAudio(projectDir, session.id);
+    assert.equal(delAudio.removedFiles, 2);
+    assert.equal(delAudio.meeting.hasAudioFiles, false);
+    assert.equal(delAudio.meeting.hasSummary, true);
+
+    assert.equal(listMeetings(projectDir).length, 1);
+    const delMeeting = deleteMeeting(projectDir, session.id);
+    assert.equal(delMeeting.deleted, true);
+    assert.equal(listMeetings(projectDir).length, 0);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('parseWhisperJsonFile parses offsets, adds chunk offset, and filters blank hallucinations', () => {
+  const dir = makeTempDir('whisper-parse-');
+  try {
+    const jsonPath = path.join(dir, 'out.json');
+    fs.writeFileSync(
+      jsonPath,
+      JSON.stringify({
+        transcription: [
+          { offsets: { from: 0, to: 1500 }, text: ' [BLANK_AUDIO] ' },
+          { offsets: { from: 2000, to: 5500 }, text: ' ทดสอบการถอดเสียง API ' },
+        ],
+      })
+    );
+    const segs = parseWhisperJsonFile(jsonPath, { speakerKey: 'Me', offsetSec: 300 });
+    assert.equal(segs.length, 1);
+    assert.equal(segs[0].startSec, 302);
+    assert.equal(segs[0].endSec, 305.5);
+    assert.equal(segs[0].speakerKey, 'Me');
+    assert.equal(segs[0].text, 'ทดสอบการถอดเสียง API');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('meeting-config stores preferences securely and masks geminiApiKey', () => {
+  const dataDir = makeTempDir('meeting-data-');
+  try {
+    saveMeetingConfig(dataDir, {
+      defaultEngine: 'antigravity_native',
+      geminiApiKey: 'AIzaSyTestSecretKey123456',
+      chunkSeconds: 240,
+    });
+    const loaded = loadMeetingConfig(dataDir);
+    assert.equal(loaded.defaultEngine, 'antigravity_native');
+    assert.equal(loaded.chunkSeconds, 240);
+    assert.equal(loaded.geminiApiKey, 'AIzaSyTestSecretKey123456');
+
+    const ui = redactMeetingConfigForUi(loaded, dataDir);
+    assert.equal(ui.hasGeminiApiKey, true);
+    assert.ok(ui.geminiApiKeyMasked.includes('••••'));
+    assert.ok(!ui.geminiApiKeyMasked.includes('TestSecret'));
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('MeetingService handles import and native prompt generation', async () => {
+  const projectDir = makeTempDir('meeting-svc-proj-');
+  const dataDir = makeTempDir('meeting-svc-data-');
+  try {
+    const svc = new MeetingService(dataDir);
+    const wavB64 = makeTinyWavBuffer(200).toString('base64');
+
+    const imported = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wavB64,
+      fileName: 'sprint-sync.wav',
+      title: 'Sprint 14 Sync',
+      template: 'standup_sprint',
+      language: 'th',
+    });
+
+    const meetingId = imported.structuredContent.selectedMeeting.id;
+    assert.equal(imported.structuredContent.selectedMeeting.title, 'Sprint 14 Sync');
+
+    // Simulate active recording for this meetingId and verify app_meeting_update_meta syncs recording.title
+    svc.recorder.active = {
+      meetingId,
+      projectPath: projectDir,
+      title: 'Sprint 14 Sync',
+      source: 'both',
+      state: 'recording',
+      elapsedSec: 42,
+      micLevel: 0.2,
+      micDb: -30,
+      systemLevel: 0.1,
+      systemDb: -40,
+      chunkIndex: 1,
+      chunks: [],
+      lastError: null,
+    };
+    const renamed = await svc.handleToolCall('app_meeting_update_meta', {
+      projectPath: projectDir,
+      meetingId,
+      title: 'Sprint 14 Planning (Renamed)',
+    });
+    assert.equal(renamed.structuredContent.selectedMeeting.title, 'Sprint 14 Planning (Renamed)');
+    assert.equal(renamed.structuredContent.recording.title, 'Sprint 14 Planning (Renamed)');
+    svc.recorder.active = null;
+
+    const nativeTx = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+    });
+    assert.equal(nativeTx.structuredContent.transcriptionJob.status, 'ready_for_agent');
+    assert.ok(nativeTx.structuredContent.transcriptionJob.agentPrompt.includes('read_file'));
+
+    const meeting = getMeeting(projectDir, meetingId, { includeContent: true });
+    const summaryPrompt = buildAgentSummaryPrompt({ meeting, mode: 'from_transcript' });
+    assert.ok(summaryPrompt.includes('meeting_save_summary'));
+
+    await assert.rejects(
+      () =>
+        svc.handleToolCall('app_meeting_build_prompt', {
+          projectPath: projectDir,
+          meetingId,
+          action: 'handoff_pm',
+        }),
+      /Unknown prompt action/
+    );
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-part recordings: import append, incremental native prompt, append transcript, stale summary & legacy compatibility', async () => {
+  const projectDir = makeTempDir('meeting-multi-proj-');
+  const dataDir = makeTempDir('meeting-multi-data-');
+  try {
+    const svc = new MeetingService(dataDir);
+    const wav1 = makeTinyWavBuffer(300).toString('base64');
+    const wav2 = makeTinyWavBuffer(400).toString('base64');
+
+    // 1. Round 1 import
+    const r1 = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wav1,
+      fileName: 'part1.wav',
+      title: 'Architecture Workshop',
+      template: 'tech_review',
+      language: 'th',
+    });
+    const meetingId = r1.structuredContent.selectedMeeting.id;
+    assert.equal(r1.structuredContent.selectedMeeting.sessions.length, 1);
+    assert.equal(r1.structuredContent.selectedMeeting.chunks.length, 1);
+    assert.equal(r1.structuredContent.selectedMeeting.chunks[0].sessionIndex, 1);
+    assert.equal(r1.structuredContent.selectedMeeting.hasPendingAudio, true);
+
+    // 2. Transcribe + Summarize Round 1
+    await svc.handleToolCall('meeting_save_transcript', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+      sessionIndex: 1,
+      chunkIndices: [1],
+      segments: [{ startSec: 2, endSec: 8, speakerKey: 'Me', text: 'เริ่มประชุมรอบแรก' }],
+    });
+    const afterSum1 = await svc.handleToolCall('meeting_save_summary', {
+      projectPath: projectDir,
+      meetingId,
+      template: 'tech_review',
+      markdown: '# สรุปการประชุม: Architecture Workshop\n\n- รอบแรกตกลงใช้ PostGIS',
+    });
+    assert.equal(afterSum1.structuredContent.hasPendingAudio, false);
+    assert.equal(afterSum1.structuredContent.summaryStale, false);
+
+    // 3. Append Round 2 into SAME meeting
+    const r2 = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      meetingId,
+      base64Data: wav2,
+      fileName: 'part2.wav',
+    });
+    const m2 = r2.structuredContent.selectedMeeting;
+    assert.equal(m2.id, meetingId);
+    assert.equal(m2.sessions.length, 2);
+    assert.equal(m2.chunks.length, 2);
+    assert.equal(m2.chunks[1].chunkIndex, 2);
+    assert.equal(m2.chunks[1].sessionIndex, 2);
+    assert.equal(m2.untranscribedChunkCount, 1);
+    assert.equal(m2.hasPendingAudio, true);
+    assert.equal(m2.summaryStale, true);
+
+    // Verify getNextChunkAndSessionInfo guards against orphan disk chunk files
+    fs.writeFileSync(path.join(m2.audioDir, 'chunk-005-mix.m4a'), Buffer.from('stub'));
+    const nextInfo = getNextChunkAndSessionInfo(projectDir, meetingId);
+    assert.equal(nextInfo.nextChunkIndex, 6);
+    assert.equal(nextInfo.nextSessionIndex, 3);
+    fs.unlinkSync(path.join(m2.audioDir, 'chunk-005-mix.m4a'));
+
+    // 4. Incremental Antigravity Native prompt should only reference chunk-002 and request append: true
+    const incNative = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+    });
+    assert.ok(incNative.structuredContent.transcriptionJob.agentPrompt.includes('chunk-002-import.wav'));
+    assert.ok(!incNative.structuredContent.transcriptionJob.agentPrompt.includes('chunk-001-import.wav'));
+    assert.ok(incNative.structuredContent.transcriptionJob.agentPrompt.includes('append: `true`'));
+
+    // Force retranscribe should reference BOTH chunks
+    const fullNative = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+      forceRetranscribe: true,
+    });
+    assert.ok(fullNative.structuredContent.transcriptionJob.agentPrompt.includes('chunk-001-import.wav'));
+    assert.ok(fullNative.structuredContent.transcriptionJob.agentPrompt.includes('chunk-002-import.wav'));
+
+    // 5. Append Round 2 transcript -> merges both rounds, renders ### รอบที่ 1 / รอบที่ 2 dividers
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterTx2 = await svc.handleToolCall('meeting_save_transcript', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+      append: true,
+      sessionIndex: 2,
+      chunkIndices: [2],
+      segments: [{ startSec: 1, endSec: 6, speakerKey: 'Participant', text: 'รอบสองสรุปเรื่อง Cache' }],
+    });
+    const mTx2 = afterTx2.structuredContent;
+    assert.equal(mTx2.transcriptSegments.length, 2);
+    assert.equal(mTx2.transcriptSegments[0].sessionIndex, 1);
+    assert.equal(mTx2.transcriptSegments[1].sessionIndex, 2);
+    assert.ok(mTx2.transcriptMarkdown.includes('### รอบที่ 1'));
+    assert.ok(mTx2.transcriptMarkdown.includes('### รอบที่ 2'));
+    assert.equal(mTx2.hasPendingAudio, false);
+    assert.equal(mTx2.summaryStale, true);
+
+    // 6. Updating summary clears summaryStale
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterSum2 = await svc.handleToolCall('meeting_save_summary', {
+      projectPath: projectDir,
+      meetingId,
+      template: 'tech_review',
+      markdown: '# สรุปการประชุม: Architecture Workshop\n\n- รอบแรก PostGIS\n- รอบสอง Redis Cache',
+    });
+    assert.equal(afterSum2.structuredContent.summaryStale, false);
+
+    // 7. Legacy compatibility: strip sessions & transcribedChunkIndices from disk -> should NOT falsely flag pending
+    const metaPath = path.join(m2.meetingDir, 'meeting.json');
+    const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+    delete rawMeta.sessions;
+    delete rawMeta.transcribedChunkIndices;
+    delete rawMeta.transcriptUpdatedAt;
+    delete rawMeta.summaryUpdatedAt;
+    fs.writeFileSync(metaPath, JSON.stringify(rawMeta, null, 2));
+    const tJsonPath = path.join(m2.meetingDir, 'transcript.json');
+    const rawTJson = JSON.parse(fs.readFileSync(tJsonPath, 'utf-8'));
+    delete rawTJson.transcribedChunkIndices;
+    fs.writeFileSync(tJsonPath, JSON.stringify(rawTJson, null, 2));
+
+    const legacyLoaded = getMeeting(projectDir, meetingId, { includeContent: true });
+    assert.ok(legacyLoaded.sessions.length >= 1);
+    assert.equal(legacyLoaded.hasPendingAudio, false);
+    assert.equal(legacyLoaded.summaryStale, false);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Live mic mute control and excludeMic transcription safety net work cleanly', async () => {
+  const projectDir = makeTempDir('meeting-mute-proj-');
+  const dataDir = makeTempDir('meeting-mute-data-');
+  try {
+    const svc = new MeetingService(dataDir);
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Client Call — Mute Test',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+
+    // Write separate mic, system, and mix files for Chunk #1
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-mic.wav'), makeTinyWavBuffer(200));
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-system.wav'), makeTinyWavBuffer(200));
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-mix.m4a'), Buffer.from('stub-mix'));
+    updateMeetingMeta(projectDir, session.id, {
+      status: 'recorded',
+      chunks: [
+        {
+          chunkIndex: 1,
+          sessionIndex: 1,
+          startSec: 0,
+          endSec: 60,
+          durationSec: 60,
+          micFile: 'chunk-001-mic.wav',
+          systemFile: 'chunk-001-system.wav',
+          mixFile: 'chunk-001-mix.m4a',
+          micHasSpeech: true,
+          systemHasSpeech: true,
+        },
+      ],
+    });
+
+    // 1. Live mic mute / unmute writes stdin commands & updates snapshot.recording.micMuted
+    const written = [];
+    svc.recorder.active = {
+      proc: { stdin: { write: (cmd) => written.push(cmd) } },
+      meetingId: session.id,
+      projectPath: projectDir,
+      title: session.title,
+      source: 'both',
+      sessionIndex: 1,
+      micMuted: false,
+      state: 'recording',
+      elapsedSec: 15,
+      micLevel: 0.7,
+      micDb: -12,
+      systemLevel: 0.4,
+      systemDb: -24,
+      chunkIndex: 1,
+      chunks: [],
+      lastError: null,
+    };
+
+    const mutedSnap = await svc.handleToolCall('app_meeting_set_mic_muted', { muted: true });
+    assert.equal(mutedSnap.structuredContent.recording.micMuted, true);
+    assert.equal(mutedSnap.structuredContent.recording.micLevel, 0);
+    assert.equal(written[0], 'mute_mic\n');
+
+    const unmutedSnap = await svc.handleToolCall('app_meeting_set_mic_muted', { muted: false });
+    assert.equal(unmutedSnap.structuredContent.recording.micMuted, false);
+    assert.equal(written[1], 'unmute_mic\n');
+    svc.recorder.active = null;
+
+    // 2. excludeMic: true in antigravity_native uses system.wav instead of mix.m4a
+    const nativeExcludeMic = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      engine: 'antigravity_native',
+      excludeMic: true,
+    });
+    const prompt = nativeExcludeMic.structuredContent.transcriptionJob.agentPrompt;
+    assert.ok(prompt.includes('chunk-001-system.wav'));
+    assert.ok(!prompt.includes('chunk-001-mix.m4a'));
+    assert.ok(prompt.includes('ไม่รวมเสียงไมค์'));
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP server registers Along Meeting resource/tools and serves built singlefile HTML', async () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const serverPath = path.resolve(__dirname, '..', 'meeting-mcp-server.mjs');
+  const dataDir = makeTempDir('meeting-mcp-data-');
+  const projDir = makeTempDir('meeting-mcp-proj-');
+
+  const proc = spawn(process.execPath, [serverPath, `--data-dir=${dataDir}`], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const pending = new Map();
+  const rl = readline.createInterface({ input: proc.stdout });
+  rl.on('line', (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 5000);
+      pending.set(id, (msg) => {
+        clearTimeout(t);
+        resolve(msg);
+      });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const toolsRes = await rpc(1, 'tools/list');
+    const msTool = toolsRes.result.tools.find((t) => t.name === 'ui_preview_meeting_studio');
+    assert.ok(msTool, 'ui_preview_meeting_studio should be registered');
+    assert.equal(msTool._meta.ui.resourceUri, 'ui://meeting-studio/app.html');
+    assert.equal(msTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+
+    const resList = await rpc(2, 'resources/list');
+    assert.ok(resList.result.resources.some((r) => r.uri === 'ui://meeting-studio/app.html'));
+
+    const resRead = await rpc(3, 'resources/read', { uri: 'ui://meeting-studio/app.html' });
+    const content = resRead.result.contents[0];
+    assert.equal(content.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(content.text.includes('<!doctype html>') || content.text.includes('<!DOCTYPE html>'));
+
+    const callRes = await rpc(4, 'tools/call', {
+      name: 'ui_preview_meeting_studio',
+      arguments: { projectPath: projDir },
+    });
+    assert.equal(callRes.result.isError, undefined);
+    assert.equal(callRes.result.structuredContent.projectPath, projDir);
+    assert.equal(callRes.result.structuredContent.templates.length, 4);
+  } finally {
+    proc.kill('SIGTERM');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projDir, { recursive: true, force: true });
+  }
+});
+
+test('transcript segments missing startSec/endSec/speakerKey are normalized on save and on legacy disk read', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-norm-proj-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-norm-data-'));
+  const svc = new MeetingService({ pluginDataDir: dataDir, defaultProjectPath: projectDir });
+
+  try {
+    const meeting = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Missing Timestamps Meeting',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+
+    // 1. Save segments omitting startSec, endSec, and speakerKey (matching Antigravity Native partial payloads)
+    const saved = await svc.handleToolCall('meeting_save_transcript', {
+      projectPath: projectDir,
+      meetingId: meeting.id,
+      engine: 'antigravity_native',
+      segments: [
+        { chunkIndex: 1, endSec: 5, sessionIndex: 1, speakerKey: 'Participant', text: 'ทดสอบไม่มี startSec' },
+        { chunkIndex: 1, startSec: 5, text: 'ทดสอบไม่มี endSec และ speakerKey' },
+      ],
+    });
+    const segsAfterSave = saved.structuredContent.transcriptSegments;
+    assert.equal(segsAfterSave.length, 2);
+    assert.equal(typeof segsAfterSave[0].startSec, 'number');
+    assert.equal(segsAfterSave[0].startSec, 0);
+    assert.equal(segsAfterSave[0].endSec, 5);
+    assert.equal(segsAfterSave[1].startSec, 5);
+    assert.equal(segsAfterSave[1].endSec, 5);
+    assert.equal(segsAfterSave[1].speakerKey, 'Speaker');
+
+    // 2. Simulate an already-saved legacy transcript.json on disk missing startSec
+    const tJsonPath = path.join(meeting.meetingDir, 'transcript.json');
+    fs.writeFileSync(
+      tJsonPath,
+      JSON.stringify(
+        {
+          engine: 'antigravity_native',
+          language: 'th',
+          generatedAt: new Date().toISOString(),
+          segments: [
+            { chunkIndex: 1, endSec: 11, sessionIndex: 1, speakerKey: 'Participant', text: 'legacy no startSec' },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const snap = await svc.handleToolCall('app_meeting_snapshot', {
+      projectPath: projectDir,
+      meetingId: meeting.id,
+    });
+    const snapSegs = snap.structuredContent.selectedMeeting.transcriptSegments;
+    assert.equal(snapSegs.length, 1);
+    assert.equal(snapSegs[0].startSec, 0);
+    assert.equal(snapSegs[0].endSec, 11);
+    assert.equal(snapSegs[0].speakerKey, 'Participant');
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Project persistence remembers lastProjectPath, pin/remove, missing folder fallback, browseDirs, and recording guard', async () => {
+  const dataDir = makeTempDir('meeting-proj-data-');
+  const rootDir = makeTempDir('meeting-proj-root-');
+  const projA = path.join(rootDir, 'alpha-project');
+  const projB = path.join(rootDir, 'beta-project');
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+
+  try {
+    // Create a meeting in projA so meetingCount > 0
+    createMeetingSession({ projectPath: projA, title: 'Alpha Kickoff' });
+
+    const svc1 = new MeetingService(dataDir);
+    await svc1.handleToolCall('ui_preview_meeting_studio', { projectPath: projA });
+    const snapB = await svc1.handleToolCall('app_meeting_snapshot', { projectPath: projB });
+    assert.equal(snapB.structuredContent.projectPath, projB);
+    assert.equal(snapB.structuredContent.recentProjects.length, 2);
+    assert.equal(snapB.structuredContent.recentProjects[0].path, projB);
+
+    // Pin projA -> moves to top
+    const pinnedRes = await svc1.handleToolCall('app_meeting_manage_projects', {
+      action: 'pin',
+      projectPath: projA,
+      activeProjectPath: projB,
+    });
+    assert.equal(pinnedRes.structuredContent.recentProjects[0].path, projA);
+    assert.equal(pinnedRes.structuredContent.recentProjects[0].pinned, true);
+    assert.equal(pinnedRes.structuredContent.recentProjects[0].meetingCount, 1);
+
+    // Simulate MCP server restart (new MeetingService instance) opening with {}
+    const svc2 = new MeetingService(dataDir);
+    const restored = await svc2.handleToolCall('ui_preview_meeting_studio', {});
+    assert.equal(restored.structuredContent.projectPath, projB);
+
+    // Delete projB on disk -> restart should fall back to projA (next existing recent project)
+    fs.rmSync(projB, { recursive: true, force: true });
+    const svc3 = new MeetingService(dataDir);
+    const fallback = await svc3.handleToolCall('ui_preview_meeting_studio', {});
+    assert.equal(fallback.structuredContent.projectPath, projA);
+    const missingEntry = fallback.structuredContent.recentProjects.find((p) => p.path === projB);
+    assert.equal(missingEntry?.exists, false);
+
+    // Remove missing projB from recent list
+    const removedRes = await svc3.handleToolCall('app_meeting_manage_projects', {
+      action: 'remove',
+      projectPath: projB,
+      activeProjectPath: projA,
+    });
+    assert.equal(removedRes.structuredContent.recentProjects.length, 1);
+
+    // In-app directory browser lists projA with hasMeetings=true
+    const browseRes = await svc3.handleToolCall('app_meeting_browse_dirs', {
+      dirPath: rootDir,
+      currentProjectPath: projA,
+    });
+    assert.equal(browseRes.structuredContent.ok, true);
+    const alphaEntry = browseRes.structuredContent.entries.find((e) => e.name === 'alpha-project');
+    assert.equal(alphaEntry?.hasMeetings, true);
+    assert.equal(alphaEntry?.meetingCount, 1);
+
+    // Recording guard blocks switching project while recording
+    svc3.recorder.active = { projectPath: projA, meetingId: 'rec-1', title: 'Live' };
+    await assert.rejects(
+      () => svc3.handleToolCall('app_meeting_snapshot', { projectPath: rootDir }),
+      /หยุดการอัดเสียงก่อนเปลี่ยนโปรเจกต์/
+    );
+    await assert.rejects(
+      () => svc3.handleToolCall('app_meeting_pick_folder', {}),
+      /หยุดการอัดเสียงก่อนเปลี่ยนโปรเจกต์/
+    );
+    svc3.recorder.active = null;
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('app_meeting_start_transcription passes selected template to antigravity_native agentPrompt', async () => {
+  const projectDir = makeTempDir('meeting-tpl-proj-');
+  const dataDir = makeTempDir('meeting-tpl-data-');
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Architecture Sync',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-mix.m4a'), Buffer.from('fake-audio'));
+
+    const svc = new MeetingService(dataDir);
+    const res = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      engine: 'antigravity_native',
+      template: 'tech_review',
+    });
+
+    assert.equal(res.structuredContent.transcriptionJob.status, 'ready_for_agent');
+    assert.ok(res.structuredContent.transcriptionJob.agentPrompt.includes('**Template:** `tech_review`'));
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('buildSnapshot caches environment/PDF browser checks and pause/resume sets pending control guard', async () => {
+  const projectDir = makeTempDir('meeting-perf-proj-');
+  const dataDir = makeTempDir('meeting-perf-data-');
+  try {
+    const svc = new MeetingService(dataDir);
+
+    // 1. Environment cache returns same cached object within TTL and refreshes on force/invalidation
+    const env1 = svc.recorder.checkEnvironment();
+    const env2 = svc.recorder.checkEnvironment();
+    assert.strictEqual(env1, env2, 'Expected checkEnvironment() to reuse cached object within TTL');
+
+    const envForced = svc.recorder.checkEnvironment({ force: true });
+    assert.notStrictEqual(env1, envForced, 'Expected checkEnvironment({ force: true }) to recompute');
+
+    // 2. buildSnapshot reuses cached env and PDF browser, while app_meeting_update_config invalidates cache
+    const snap1 = svc.buildSnapshot({ projectPath: projectDir });
+    const cachedEnvAfterSnap1 = svc.recorder._envCache;
+    const snap2 = svc.buildSnapshot({ projectPath: projectDir });
+    assert.strictEqual(svc.recorder._envCache, cachedEnvAfterSnap1, 'Expected repeated buildSnapshot() to keep cached env');
+    assert.equal(snap1.projectPath, snap2.projectPath);
+
+    await svc.handleToolCall('app_meeting_update_config', { defaultLanguage: 'en' });
+    assert.notStrictEqual(svc.recorder._envCache, cachedEnvAfterSnap1, 'Expected config update to refresh env cache');
+
+    // 3. pauseRecording / resumeRecording writes stdin and sets pendingState guard
+    const written = [];
+    svc.recorder.active = {
+      projectPath: projectDir,
+      meetingId: 'rec-guard-1',
+      title: 'Guard Test',
+      source: 'both',
+      state: 'recording',
+      micMuted: false,
+      micLevel: 0.4,
+      micDb: -18,
+      systemLevel: 0.3,
+      systemDb: -22,
+      elapsedSec: 12,
+      chunkIndex: 1,
+      chunks: [],
+      startedAt: new Date().toISOString(),
+      proc: { stdin: { write: (s) => written.push(s) } },
+    };
+
+    const pausedStatus = svc.recorder.pauseRecording();
+    assert.equal(pausedStatus.state, 'paused');
+    assert.equal(svc.recorder.active.pendingState, 'paused');
+    assert.ok(svc.recorder.active.pendingStateUntil > Date.now());
+    assert.deepEqual(written, ['pause\n']);
+
+    const resumedStatus = svc.recorder.resumeRecording();
+    assert.equal(resumedStatus.state, 'recording');
+    assert.equal(svc.recorder.active.pendingState, 'recording');
+    assert.deepEqual(written, ['pause\n', 'resume\n']);
+
+    svc.recorder.active = null;
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('buildAgentSummaryPrompt emits absolute paths and explicit projectPath in both modes', () => {
+  const projectDir = makeTempDir('meeting-abs-proj-');
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Absolute Path Check',
+      template: 'general_mom',
+      source: 'import',
+      language: 'th',
+    });
+    fs.writeFileSync(path.join(session.audioDir, 'chunk-001-import.wav'), makeTinyWavBuffer(100));
+    const updated = updateMeetingMeta(projectDir, session.id, {
+      chunks: [
+        {
+          chunkIndex: 1,
+          sessionIndex: 1,
+          importFile: 'chunk-001-import.wav',
+          durationSec: 5,
+        },
+      ],
+    });
+    saveTranscript(projectDir, session.id, {
+      engine: 'local_whisper',
+      segments: [{ startSec: 0, endSec: 5, speakerKey: 'Me', text: 'ทดสอบ' }],
+    });
+    const full = getMeeting(projectDir, session.id, { includeContent: true });
+    const resolvedProject = path.resolve(projectDir);
+    const expectedAudioAbs = path.join(full.audioDir, 'chunk-001-import.wav');
+    const expectedTranscriptAbs = full.transcriptPath;
+
+    const nativePrompt = buildAgentSummaryPrompt({ meeting: full, mode: 'antigravity_native' });
+    assert.ok(nativePrompt.includes(resolvedProject), 'native prompt should include resolved projectPath');
+    assert.ok(nativePrompt.includes(expectedAudioAbs), 'native prompt should include absolute audio path');
+    assert.ok(nativePrompt.includes(`projectPath: \`${resolvedProject}\``));
+
+    const summaryPrompt = buildAgentSummaryPrompt({ meeting: full, mode: 'from_transcript' });
+    assert.ok(summaryPrompt.includes(`**Project Path:** \`${resolvedProject}\``));
+    assert.ok(summaryPrompt.includes(expectedTranscriptAbs), 'summary prompt should include absolute transcript path');
+    assert.ok(summaryPrompt.includes(`projectPath: \`${resolvedProject}\``));
+    assert.ok(updated.id === session.id);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('ConversationService background dispatch, antigravityModel config, and GetConversation status tracking', async () => {
+  const projectDir = makeTempDir('meeting-conv-proj-');
+  const dataDir = makeTempDir('meeting-conv-data-');
+  try {
+    const rpcCalls = [];
+    let mockRunState = 'RUN_STATE_RUNNING';
+
+    const mockFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      rpcCalls.push({ url, headers: init.headers, body });
+      if (url.endsWith('/CreateConversation')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversation: {
+              id: 'conv-bg-999',
+              annotations: { title: body.title },
+              state: { runState: 'RUN_STATE_RUNNING' },
+            },
+          }),
+        };
+      }
+      if (url.endsWith('/GetConversation')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversation: {
+              id: body.conversationId,
+              state: { runState: mockRunState },
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const svc = new MeetingService(dataDir, {
+      conversationEnv: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
+        ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
+      },
+      fetchImpl: mockFetch,
+    });
+
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Q4 Roadmap Sync',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+
+    // Default antigravityModel is pro, and conversationServiceReady is true
+    const snap0 = svc.buildSnapshot({ projectPath: projectDir, meetingId: session.id });
+    assert.equal(snap0.environment.conversationServiceReady, true);
+    assert.equal(snap0.config.antigravityModel, 'pro');
+
+    // Update antigravityModel to flash
+    const afterCfg = await svc.handleToolCall('app_meeting_update_config', {
+      antigravityModel: 'flash',
+    });
+    assert.equal(afterCfg.structuredContent.config.antigravityModel, 'flash');
+
+    // Dispatch background conversation
+    const dispatched = await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Summarize Q4 Roadmap Sync',
+      label: 'สรุปประชุม',
+    });
+    assert.equal(dispatched.structuredContent.ok, true);
+    assert.equal(dispatched.structuredContent.conversationId, 'conv-bg-999');
+    assert.equal(dispatched.structuredContent.title, 'สรุปประชุม: Q4 Roadmap Sync');
+    assert.equal(rpcCalls[0].headers['x-antigravity-csrf-token'], 'test-csrf-token');
+    assert.equal(rpcCalls[0].body.model, 'flash');
+    assert.deepEqual(rpcCalls[0].body.tags, ['along-meeting']);
+    assert.equal(rpcCalls[0].body.title, 'สรุปประชุม: Q4 Roadmap Sync');
+
+    // Snapshot while still running keeps backgroundAgentJob running
+    const snapRunning = await svc.handleToolCall('app_meeting_snapshot', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(snapRunning.structuredContent.backgroundAgentJob.status, 'running');
+    assert.equal(snapRunning.structuredContent.backgroundAgentJob.runState, 'RUN_STATE_RUNNING');
+
+    // Simulate job stopping prematurely (RUN_STATE_IDLE twice after grace period)
+    svc.bgJobs.get(session.id).startedAt = Date.now() - 10_000;
+    mockRunState = 'RUN_STATE_IDLE';
+    const snapIdle1 = await svc.handleToolCall('app_meeting_snapshot', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(snapIdle1.structuredContent.backgroundAgentJob.status, 'running');
+
+    const snapIdle2 = await svc.handleToolCall('app_meeting_snapshot', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(snapIdle2.structuredContent.backgroundAgentJob.status, 'stopped');
+    assert.ok(snapIdle2.structuredContent.backgroundAgentJob.error.includes('สรุปประชุม: Q4 Roadmap Sync'));
+
+    // Dismissing clears backgroundAgentJob
+    const snapDismissed = await svc.handleToolCall('app_meeting_dismiss_bg_job', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(snapDismissed.structuredContent.backgroundAgentJob, null);
+
+    // Without env vars, conversationServiceReady is false
+    const offlineSvc = new MeetingService(dataDir, { conversationEnv: {} });
+    const offlineSnap = offlineSvc.buildSnapshot({ projectPath: projectDir, meetingId: session.id });
+    assert.equal(offlineSnap.environment.conversationServiceReady, false);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,23 @@
+{
+  "name": "along-meeting",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Along Meeting — Standalone Antigravity MCP App plugin for macOS dual-channel meeting recording, offline/native transcription, and multi-template MOM summarization.",
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "build:native": "node scripts/setup.mjs --rebuild-native --no-whisper",
+    "build:whisper": "node scripts/build-whisper-universal.mjs",
+    "build": "npm --prefix apps/meeting-studio install --no-audit --no-fund && npm --prefix apps/meeting-studio run build",
+    "build:ui": "npm --prefix apps/meeting-studio run build",
+    "dev:ui": "npm --prefix apps/meeting-studio run dev",
+    "typecheck": "npm --prefix apps/meeting-studio run typecheck",
+    "lint": "npm --prefix apps/meeting-studio run lint",
+    "test:ui": "npm --prefix apps/meeting-studio run test",
+    "test:server": "node --test scripts/meeting/*.test.mjs",
+    "test": "npm run test:server && npm run test:ui"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

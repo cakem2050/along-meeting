@@ -1,0 +1,1807 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  App as McpApp,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { createMeetingBridge, type HostAppLike, type MeetingBridge } from './bridge/meeting-bridge';
+import {
+  CheckIcon,
+  FolderIcon,
+  MicIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+  SidebarIcon,
+  TrashIcon,
+  UploadIcon,
+  WaveformIcon,
+} from './components/Icons';
+import { resolvePrimaryAudioFile } from './audio/playlist';
+import { EditableTitle } from './components/EditableTitle';
+import { LiveConsole } from './components/LiveConsole';
+import { MarkdownView } from './components/MarkdownView';
+import { ProjectSwitcher } from './components/ProjectSwitcher';
+import { SettingsModal, type SettingsDraft } from './components/SettingsModal';
+import { SummaryView, type BgAgentJobState } from './components/SummaryView';
+import {
+  UnifiedAudioPlayer,
+  type ActiveAudioChunkState,
+  type ChunkPlayRequest,
+} from './components/UnifiedAudioPlayer';
+import { buildDemoSnapshot, createDemoBridge } from './demo-fixture';
+import {
+  MeetingSnapshotSchema,
+  type MeetingItem,
+  type MeetingSnapshot,
+} from './schema/meeting-schema';
+
+type DetailTab = 'summary' | 'transcript' | 'bookmarks' | 'audio';
+type StageMode = 'meeting' | 'new_session';
+
+function formatTime(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDate(iso: string): string {
+  return String(iso || '').slice(0, 10);
+}
+
+function formatDateTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+  try {
+    return new Intl.DateTimeFormat('th-TH', {
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(d);
+  } catch {
+    return String(iso).slice(0, 16).replace('T', ' ');
+  }
+}
+
+function formatSourceLabel(source?: string): string {
+  if (source === 'both') return 'System + Mic';
+  if (source === 'import') return 'Imported';
+  if (source === 'mic') return 'Mic';
+  if (source === 'system') return 'System';
+  return source || 'Audio';
+}
+
+function resolveUrlDemoMode(): 'default' | 'recording' | 'empty' | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const demo = params.get('demo');
+  if (demo === '1' || demo === 'default') return 'default';
+  if (demo === 'recording') return 'recording';
+  if (demo === 'empty') return 'empty';
+  return null;
+}
+
+export interface MeetingStudioProps {
+  initialSnapshot?: MeetingSnapshot | null;
+  injectedBridge?: MeetingBridge | null;
+}
+
+export default function App({ initialSnapshot = null, injectedBridge = null }: MeetingStudioProps) {
+  const demoMode = useMemo(() => (injectedBridge || initialSnapshot ? null : resolveUrlDemoMode()), [
+    injectedBridge,
+    initialSnapshot,
+  ]);
+  const demoSeed = useMemo(() => (demoMode ? buildDemoSnapshot(demoMode) : null), [demoMode]);
+  const demoBridge = useMemo(() => (demoSeed ? createDemoBridge(demoSeed) : null), [demoSeed]);
+
+  const effectiveInitial = initialSnapshot || demoSeed;
+  const effectiveInjectedBridge = injectedBridge || demoBridge;
+
+  const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(effectiveInitial);
+  const [loading, setLoading] = useState(!effectiveInitial);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [hostReady, setHostReady] = useState(Boolean(effectiveInjectedBridge));
+
+  // Keep sidebar open by default on wide viewports (Full-Page) for visual balance; collapsed on narrow Side Pane
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    return window.innerWidth > 720;
+  });
+  const [stageMode, setStageMode] = useState<StageMode>(
+    effectiveInitial?.selectedMeeting && !effectiveInitial?.recording.isRecording
+      ? 'meeting'
+      : 'new_session'
+  );
+  const [searchMeetings, setSearchMeetings] = useState('');
+  const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(
+    effectiveInitial?.selectedMeeting?.id || null
+  );
+  const [detailTab, setDetailTab] = useState<DetailTab>('summary');
+  const [showReanalyze, setShowReanalyze] = useState(false);
+  const [appendTargetId, setAppendTargetId] = useState<string | null>(null);
+  const [showAudioTabPath, setShowAudioTabPath] = useState(false);
+  const [audioTabPathDraft, setAudioTabPathDraft] = useState('');
+  const audioTabFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Capture session state
+  const [newTitle, setNewTitle] = useState('');
+  const [recSource, setRecSource] = useState(effectiveInitial?.config.defaultSource || 'both');
+  const [startMicMuted, setStartMicMuted] = useState(false);
+  const [recTemplate, setRecTemplate] = useState(effectiveInitial?.config.defaultTemplate || 'general_mom');
+  const [recLanguage, setRecLanguage] = useState(effectiveInitial?.config.defaultLanguage || 'th');
+  const [excludeMicOnTranscribe, setExcludeMicOnTranscribe] = useState(false);
+
+  // Analysis & review state
+  const [selectedEngine, setSelectedEngine] = useState(
+    effectiveInitial?.config.defaultEngine || 'antigravity_native'
+  );
+  const [summaryTemplate, setSummaryTemplate] = useState(
+    effectiveInitial?.selectedMeeting?.template || 'general_mom'
+  );
+  const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>(
+    effectiveInitial?.selectedMeeting?.speakers || {}
+  );
+  const [transcriptQuery, setTranscriptQuery] = useState('');
+  const [bmText, setBmText] = useState('');
+  const [bmTag, setBmTag] = useState('note');
+  const [generatedPrompt, setGeneratedPrompt] = useState<string | null>(null);
+  const [highlightedSegmentSec, setHighlightedSegmentSec] = useState<number | null>(null);
+  const [bgAgentJob, setBgAgentJob] = useState<BgAgentJobState | null>(null);
+  const [chunkPlayRequest, setChunkPlayRequest] = useState<ChunkPlayRequest | null>(null);
+  const [activeAudioChunk, setActiveAudioChunk] = useState<ActiveAudioChunkState>({
+    chunkIndex: null,
+    fileName: null,
+    isPlaying: false,
+    isLoading: false,
+  });
+  const chunkPlaySeqRef = useRef(0);
+  const [confirmAction, setConfirmAction] = useState<'audio' | 'meeting' | null>(null);
+
+  // Settings Modal
+  const [showSettings, setShowSettings] = useState(false);
+  const [cfgDraft, setCfgDraft] = useState<SettingsDraft>({
+    defaultEngine: 'antigravity_native',
+    defaultSource: 'both',
+    defaultTemplate: 'general_mom',
+    defaultLanguage: 'th',
+    chunkSeconds: 300,
+    whisperBinaryPath: '',
+    whisperModelPath: '',
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash',
+    antigravityModel: 'pro',
+    pdfOrgName: '',
+    pdfLogoPath: '',
+    pdfFooterText: '',
+  });
+
+  const appRef = useRef<HostAppLike | null>(null);
+  const snapshotSeqRef = useRef(0);
+  const pollInFlightRef = useRef(false);
+  const bridge = useMemo(
+    () => effectiveInjectedBridge || createMeetingBridge(appRef.current, hostReady),
+    [effectiveInjectedBridge, hostReady]
+  );
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 2800);
+  }, []);
+
+  const applySnapshot = useCallback((next: MeetingSnapshot) => {
+    setSnapshot(next);
+    if (next.recording.isRecording) {
+      setStageMode('new_session');
+    } else if (next.selectedMeeting) {
+      setSelectedMeetingId(next.selectedMeeting.id);
+      setSummaryTemplate(next.selectedMeeting.template || 'general_mom');
+      setSpeakerDraft(next.selectedMeeting.speakers || {});
+    }
+    setLoading(false);
+  }, []);
+
+  // Connect MCP App SDK
+  useEffect(() => {
+    if (effectiveInjectedBridge) {
+      if (effectiveInitial) applySnapshot(effectiveInitial);
+      return;
+    }
+
+    const mcpApp = new McpApp({ name: 'Along Meeting', version: '2.1.0' }, {});
+    appRef.current = mcpApp as unknown as HostAppLike;
+
+    mcpApp.ontoolinput = () => setLoading(true);
+    mcpApp.ontoolresult = (result) => {
+      const parsed = MeetingSnapshotSchema.safeParse(result.structuredContent);
+      if (parsed.success) {
+        applySnapshot(parsed.data);
+        setRecSource(parsed.data.config.defaultSource);
+        setRecTemplate(parsed.data.config.defaultTemplate);
+        setRecLanguage(parsed.data.config.defaultLanguage);
+        setSelectedEngine(parsed.data.config.defaultEngine);
+        setStageMode(parsed.data.selectedMeeting && !parsed.data.recording.isRecording ? 'meeting' : 'new_session');
+        if (window.innerWidth > 720 && parsed.data.meetings.length > 0) {
+          setSidebarOpen(true);
+        }
+      }
+    };
+    mcpApp.onhostcontextchanged = (ctx) => {
+      if (ctx.theme) {
+        applyDocumentTheme(ctx.theme);
+        document.documentElement.setAttribute('data-theme', ctx.theme);
+      }
+      if (ctx.styles?.variables) {
+        applyHostStyleVariables(ctx.styles.variables);
+      }
+    };
+
+    let cancelled = false;
+    mcpApp
+      .connect()
+      .then(async () => {
+        if (cancelled) return;
+        const ctx = mcpApp.getHostContext();
+        if (ctx?.theme) {
+          applyDocumentTheme(ctx.theme);
+          document.documentElement.setAttribute('data-theme', ctx.theme);
+        }
+        if (ctx?.styles?.variables) {
+          applyHostStyleVariables(ctx.styles.variables);
+        }
+        setHostReady(true);
+        const initialBridge = createMeetingBridge(mcpApp as unknown as HostAppLike, true);
+        try {
+          const snap = await initialBridge.fetchSnapshot({});
+          if (!cancelled) {
+            applySnapshot(snap);
+            setRecSource(snap.config.defaultSource);
+            setRecTemplate(snap.config.defaultTemplate);
+            setRecLanguage(snap.config.defaultLanguage);
+            setSelectedEngine(snap.config.defaultEngine);
+            setStageMode(snap.selectedMeeting && !snap.recording.isRecording ? 'meeting' : 'new_session');
+            if (window.innerWidth > 720 && snap.meetings.length > 0) {
+              setSidebarOpen(true);
+            }
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setErrorMsg(err instanceof Error ? err.message : String(err));
+            setLoading(false);
+          }
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveInjectedBridge, effectiveInitial, applySnapshot]);
+
+  const isRecording = Boolean(snapshot?.recording.isRecording);
+  const isTranscribing = snapshot?.transcriptionJob?.status === 'running';
+  const serverBgJob: BgAgentJobState | null = snapshot?.backgroundAgentJob
+    ? {
+        meetingId: snapshot.backgroundAgentJob.meetingId,
+        label: snapshot.backgroundAgentJob.label,
+        title: snapshot.backgroundAgentJob.title,
+        baselineSummaryUpdatedAt: snapshot.backgroundAgentJob.baselineSummaryUpdatedAt ?? null,
+        conversationId: snapshot.backgroundAgentJob.conversationId,
+        startedAt: snapshot.backgroundAgentJob.startedAt,
+        status: snapshot.backgroundAgentJob.status,
+        error: snapshot.backgroundAgentJob.error ?? null,
+      }
+    : null;
+  const effectiveBgAgentJob = bgAgentJob || serverBgJob;
+  const hasRunningBgAgentJob = Boolean(
+    effectiveBgAgentJob && effectiveBgAgentJob.status !== 'stopped'
+  );
+  const canAutoDispatchBackground =
+    bridge.canSendMessage() || Boolean(snapshot?.environment.conversationServiceReady);
+
+  useEffect(() => {
+    if (!hostReady || demoMode || (!isRecording && !isTranscribing && !hasRunningBgAgentJob)) return;
+    const intervalMs = isRecording ? 500 : isTranscribing ? 1200 : 1800;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (pollInFlightRef.current || cancelled) return;
+      pollInFlightRef.current = true;
+      const seqBefore = snapshotSeqRef.current;
+      try {
+        const next = await bridge.fetchSnapshot({
+          projectPath: snapshot?.projectPath,
+          meetingId: selectedMeetingId || effectiveBgAgentJob?.meetingId || undefined,
+        });
+        if (cancelled || snapshotSeqRef.current !== seqBefore) return;
+        setSnapshot(next);
+        if (effectiveBgAgentJob) {
+          const tracked =
+            next.selectedMeeting?.id === effectiveBgAgentJob.meetingId
+              ? next.selectedMeeting
+              : next.meetings.find((m) => m.id === effectiveBgAgentJob.meetingId);
+          const nextUpdatedAt = tracked?.summaryUpdatedAt || null;
+          if (nextUpdatedAt && nextUpdatedAt !== effectiveBgAgentJob.baselineSummaryUpdatedAt) {
+            setBgAgentJob(null);
+            setShowReanalyze(false);
+            showToast('วิเคราะห์และสรุปประชุมเสร็จแล้ว');
+          } else if (
+            next.backgroundAgentJob &&
+            next.backgroundAgentJob.meetingId === effectiveBgAgentJob.meetingId &&
+            next.backgroundAgentJob.status === 'stopped'
+          ) {
+            setBgAgentJob({
+              meetingId: next.backgroundAgentJob.meetingId,
+              label: next.backgroundAgentJob.label,
+              title: next.backgroundAgentJob.title,
+              baselineSummaryUpdatedAt:
+                next.backgroundAgentJob.baselineSummaryUpdatedAt ??
+                effectiveBgAgentJob.baselineSummaryUpdatedAt,
+              conversationId: next.backgroundAgentJob.conversationId,
+              startedAt: next.backgroundAgentJob.startedAt,
+              status: 'stopped',
+              error: next.backgroundAgentJob.error ?? null,
+            });
+          } else if (Date.now() - effectiveBgAgentJob.startedAt > 10 * 60 * 1000) {
+            setBgAgentJob(null);
+          }
+        }
+      } catch {
+        // transient poll error ignored
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    }, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    hostReady,
+    demoMode,
+    isRecording,
+    isTranscribing,
+    hasRunningBgAgentJob,
+    effectiveBgAgentJob,
+    bridge,
+    snapshot?.projectPath,
+    selectedMeetingId,
+    showToast,
+  ]);
+
+  const runAction = async (label: string, fn: () => Promise<MeetingSnapshot>) => {
+    const seq = ++snapshotSeqRef.current;
+    setBusyAction(label);
+    setErrorMsg(null);
+    try {
+      const next = await fn();
+      if (snapshotSeqRef.current === seq) {
+        applySnapshot(next);
+      }
+      return next;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const runRecordingControl = async (
+    optimisticPatch: Partial<MeetingSnapshot['recording']>,
+    fn: () => Promise<MeetingSnapshot>
+  ) => {
+    const seq = ++snapshotSeqRef.current;
+    const previousRecording = snapshot?.recording;
+    setErrorMsg(null);
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            recording: {
+              ...prev.recording,
+              ...optimisticPatch,
+            },
+          }
+        : prev
+    );
+    try {
+      const next = await fn();
+      if (snapshotSeqRef.current === seq) {
+        applySnapshot(next);
+      }
+      return next;
+    } catch (err) {
+      if (snapshotSeqRef.current === seq && previousRecording) {
+        setSnapshot((prev) => (prev ? { ...prev, recording: previousRecording } : prev));
+      }
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handleSelectMeeting = async (id: string) => {
+    setSelectedMeetingId(id);
+    setAppendTargetId(null);
+    setStageMode('meeting');
+    setShowReanalyze(false);
+    setShowAudioTabPath(false);
+    setExcludeMicOnTranscribe(false);
+    setChunkPlayRequest(null);
+    setGeneratedPrompt(null);
+    setHighlightedSegmentSec(null);
+    setConfirmAction(null);
+    if (window.innerWidth <= 720) setSidebarOpen(false);
+    await runAction('load', () =>
+      bridge.fetchSnapshot({ projectPath: snapshot?.projectPath, meetingId: id })
+    );
+  };
+
+  const handleOpenAppendRecording = (meeting: MeetingItem) => {
+    setAppendTargetId(meeting.id);
+    setRecSource(
+      meeting.source === 'mic' || meeting.source === 'system' || meeting.source === 'both'
+        ? meeting.source
+        : snapshot?.config.defaultSource || 'both'
+    );
+    setStageMode('new_session');
+  };
+
+  const handleStartRecording = async () => {
+    const fallbackTitle = `Meeting ${new Date().toLocaleTimeString('th-TH', {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+    const targetId = appendTargetId || undefined;
+    const res = await runAction('record', () =>
+      bridge.startRecording({
+        projectPath: snapshot?.projectPath,
+        ...(targetId ? { meetingId: targetId } : {}),
+        title: newTitle.trim() || fallbackTitle,
+        template: recTemplate,
+        source: recSource,
+        language: recLanguage,
+        ...(startMicMuted && (recSource === 'both' || recSource === 'mic')
+          ? { startMicMuted: true }
+          : {}),
+      })
+    );
+    if (res) {
+      setNewTitle('');
+      setAppendTargetId(null);
+      setStageMode('new_session');
+    }
+  };
+
+  const handleStopRecording = async () => {
+    const res = await runAction('stop', () => bridge.stopRecording());
+    if (res?.selectedMeeting) {
+      setAppendTargetId(null);
+      setStageMode('meeting');
+      setDetailTab('summary');
+      showToast('บันทึกเสียงเรียบร้อยแล้ว');
+    }
+  };
+
+  const handleUploadFile = async (file: File, targetMeetingId?: string) => {
+    setBusyAction('import');
+    setErrorMsg(null);
+    const effectiveMeetingId = targetMeetingId || appendTargetId || undefined;
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์เสียงได้'));
+        reader.readAsDataURL(file);
+      });
+      const next = await bridge.importAudio({
+        projectPath: snapshot?.projectPath,
+        ...(effectiveMeetingId ? { meetingId: effectiveMeetingId } : {}),
+        base64Data: base64,
+        fileName: file.name,
+        title: effectiveMeetingId ? undefined : newTitle.trim() || undefined,
+        template: recTemplate,
+        language: recLanguage,
+      });
+      applySnapshot(next);
+      setNewTitle('');
+      setAppendTargetId(null);
+      setStageMode('meeting');
+      if (window.innerWidth <= 720) setSidebarOpen(false);
+      showToast(effectiveMeetingId ? `เพิ่มเสียงรอบใหม่จาก ${file.name} แล้ว` : `นำเข้า ${file.name} แล้ว`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleImportPath = async (sourceFilePath: string, targetMeetingId?: string) => {
+    const effectiveMeetingId = targetMeetingId || appendTargetId || undefined;
+    const next = await runAction('import', () =>
+      bridge.importAudio({
+        projectPath: snapshot?.projectPath,
+        ...(effectiveMeetingId ? { meetingId: effectiveMeetingId } : {}),
+        sourceFilePath,
+        title: effectiveMeetingId ? undefined : newTitle.trim() || undefined,
+        template: recTemplate,
+        language: recLanguage,
+      })
+    );
+    if (next) {
+      setNewTitle('');
+      setAppendTargetId(null);
+      setStageMode('meeting');
+      showToast(effectiveMeetingId ? 'เพิ่มไฟล์เสียงรอบใหม่แล้ว' : 'นำเข้าไฟล์เสียงแล้ว');
+    }
+  };
+
+  const handleAddBookmark = async (tag: string, text: string) => {
+    const targetId = snapshot?.recording.meetingId || selectedMeetingId;
+    if (!targetId || !text.trim()) return;
+    const next = await runAction('bookmark', () =>
+      bridge.addBookmark({
+        projectPath: snapshot?.projectPath,
+        meetingId: targetId,
+        text: text.trim(),
+        tag,
+      })
+    );
+    if (next) showToast('ปักหมุดโน้ตแล้ว');
+  };
+
+  const handleDeleteBookmark = async (bookmarkId: string) => {
+    const targetId = snapshot?.recording.meetingId || selectedMeetingId;
+    if (!targetId) return;
+    await runAction('del-bm', () =>
+      bridge.deleteBookmark({
+        projectPath: snapshot?.projectPath,
+        meetingId: targetId,
+        bookmarkId,
+      })
+    );
+  };
+
+  const handleRenameMeeting = async (meetingId: string, nextTitle: string) => {
+    const clean = nextTitle.trim();
+    if (!meetingId || !clean) return;
+    const ok = await runAction('rename', () =>
+      bridge.updateMeta({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        title: clean,
+      })
+    );
+    if (ok) showToast('เปลี่ยนชื่อการประชุมแล้ว');
+  };
+
+  const dispatchPrompt = async (
+    promptText: string,
+    label: string,
+    options?: {
+      target?: 'current' | 'new';
+      meeting?: MeetingItem;
+    }
+  ) => {
+    const target = options?.target ?? 'current';
+    if (bridge.canSendMessage()) {
+      const res = await bridge.sendChatPrompt(promptText, { target });
+      if (res.ok) {
+        if (target === 'new' && options?.meeting) {
+          setGeneratedPrompt(null);
+          setBgAgentJob({
+            meetingId: options.meeting.id,
+            label,
+            baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+            conversationId: res.conversationId,
+            startedAt: Date.now(),
+            status: 'running',
+            error: null,
+          });
+          showToast(`${label} — กำลังรันใน Background`);
+        } else {
+          setGeneratedPrompt(promptText);
+          showToast(`${label} — ส่งเข้าแชทแล้ว`);
+        }
+        return;
+      }
+    } else if (
+      target === 'new' &&
+      options?.meeting &&
+      snapshot?.environment.conversationServiceReady &&
+      bridge.dispatchBackground
+    ) {
+      try {
+        const res = await bridge.dispatchBackground({
+          projectPath: snapshot?.projectPath,
+          meetingId: options.meeting.id,
+          prompt: promptText,
+          title: `สรุปประชุม: ${options.meeting.title}`,
+          label,
+          baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+        });
+        if (res.ok) {
+          setGeneratedPrompt(null);
+          setBgAgentJob({
+            meetingId: options.meeting.id,
+            label,
+            title: res.title || `สรุปประชุม: ${options.meeting.title}`,
+            baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+            conversationId: res.conversationId,
+            startedAt: res.job?.startedAt || Date.now(),
+            status: 'running',
+            error: null,
+          });
+          showToast(`${label} — สร้างแชท Background แล้ว`);
+          return;
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    }
+    setGeneratedPrompt(promptText);
+    try {
+      await navigator.clipboard.writeText(promptText);
+      showToast(
+        target === 'new'
+          ? 'คัดลอก Prompt แล้ว (เปิดผ่าน Side Pane เพื่อรัน Background อัตโนมัติ)'
+          : 'คัดลอก Prompt แล้ว'
+      );
+    } catch {
+      showToast('สร้าง Prompt พร้อมแล้ว');
+    }
+  };
+
+  const handleStartTranscription = async (meeting: MeetingItem, forceRetranscribe = false) => {
+    const next = await runAction('transcribe', () =>
+      bridge.startTranscription({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+        engine: selectedEngine,
+        language: meeting.language,
+        template: summaryTemplate,
+        ...(forceRetranscribe ? { forceRetranscribe: true } : {}),
+        ...(excludeMicOnTranscribe ? { excludeMic: true } : {}),
+      })
+    );
+    if (next?.transcriptionJob?.status === 'ready_for_agent' && next.transcriptionJob.agentPrompt) {
+      await dispatchPrompt(next.transcriptionJob.agentPrompt, 'วิเคราะห์และสรุปด้วย Antigravity Native', {
+        target: 'new',
+        meeting,
+      });
+    } else if (next) {
+      showToast(forceRetranscribe ? 'กำลังถอดเสียงใหม่ทั้งหมด...' : 'กำลังถอดเสียง...');
+    }
+  };
+
+  const handleBuildPrompt = async (
+    meeting: MeetingItem,
+    action: 'summarize' | 'native_analyze',
+    label: string
+  ) => {
+    setBusyAction(action);
+    setErrorMsg(null);
+    try {
+      const built = await bridge.buildPrompt({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+        action,
+        template: summaryTemplate,
+      });
+      await dispatchPrompt(built.prompt, label, { target: 'new', meeting });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePlayChunk = useCallback((chunkIndex: number) => {
+    chunkPlaySeqRef.current += 1;
+    setChunkPlayRequest({ chunkIndex, seq: chunkPlaySeqRef.current });
+  }, []);
+
+  const openSettings = () => {
+    if (snapshot) {
+      setCfgDraft({
+        defaultEngine: snapshot.config.defaultEngine,
+        defaultSource: snapshot.config.defaultSource,
+        defaultTemplate: snapshot.config.defaultTemplate,
+        defaultLanguage: snapshot.config.defaultLanguage,
+        chunkSeconds: snapshot.config.chunkSeconds,
+        whisperBinaryPath: snapshot.config.whisperBinaryPath,
+        whisperModelPath: snapshot.config.whisperModelPath,
+        geminiApiKey: snapshot.config.geminiApiKeyMasked || '',
+        geminiModel: snapshot.config.geminiModel,
+        antigravityModel: snapshot.config.antigravityModel || 'pro',
+        pdfOrgName: snapshot.config.pdfOrgName || '',
+        pdfLogoPath: snapshot.config.pdfLogoPath || '',
+        pdfFooterText: snapshot.config.pdfFooterText || '',
+      });
+    }
+    setShowSettings(true);
+  };
+
+  const handleExportPdf = async (meeting: MeetingItem, includeTranscript: boolean) => {
+    if (!bridge.exportPdf) return;
+    setBusyAction('export_pdf');
+    setErrorMsg(null);
+    try {
+      const res = await bridge.exportPdf({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+        includeTranscript,
+      });
+      setSnapshot(res.snapshot);
+      showToast(
+        includeTranscript
+          ? 'สร้างรายงาน PDF พร้อม Transcript แล้ว'
+          : 'สร้างรายงาน PDF เรียบร้อยแล้ว'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenPdf = async (meeting: MeetingItem, mode: 'open' | 'reveal') => {
+    if (!bridge.openPdf) return;
+    setErrorMsg(null);
+    try {
+      await bridge.openPdf({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+        mode,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePickLogo = async () => {
+    if (!bridge.pickLogo) return;
+    setErrorMsg(null);
+    try {
+      const res = await bridge.pickLogo({
+        defaultPath: cfgDraft.pdfLogoPath || snapshot?.projectPath,
+      });
+      if (res.status === 'picked' && res.path) {
+        setCfgDraft((prev) => ({ ...prev, pdfLogoPath: res.path || '' }));
+      } else if (res.status !== 'cancelled' && res.message) {
+        setErrorMsg(res.message);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const filteredMeetings = useMemo(() => {
+    const list = snapshot?.meetings || [];
+    const q = searchMeetings.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((m) => m.title.toLowerCase().includes(q));
+  }, [snapshot?.meetings, searchMeetings]);
+
+  const selected = snapshot?.selectedMeeting || null;
+  const env = snapshot?.environment;
+  const needsMacPermissions =
+    env?.platform === 'darwin' &&
+    (env.permissions.micPermission !== 'authorized' || !env.permissions.screenPermission);
+  const hasSetupNotice = needsMacPermissions || !env?.whisperReady;
+
+  const filteredSegments = useMemo(() => {
+    const segs = selected?.transcriptSegments || [];
+    const q = transcriptQuery.trim().toLowerCase();
+    if (!q) return segs;
+    return segs.filter((s) => {
+      const speaker = (selected?.speakers?.[s.speakerKey] || s.speakerKey).toLowerCase();
+      return s.text.toLowerCase().includes(q) || speaker.includes(q);
+    });
+  }, [selected, transcriptQuery]);
+
+  const sessionMap = useMemo(() => {
+    const map = new Map<number, NonNullable<MeetingItem['sessions']>[number]>();
+    for (const s of selected?.sessions || []) {
+      map.set(s.sessionIndex, s);
+    }
+    return map;
+  }, [selected?.sessions]);
+
+  const segmentGroups = useMemo(() => {
+    const groups: Array<{ sessionIndex: number; segments: typeof filteredSegments }> = [];
+    for (const seg of filteredSegments) {
+      const sIdx = seg.sessionIndex || 1;
+      const last = groups.at(-1);
+      if (last && last.sessionIndex === sIdx) {
+        last.segments.push(seg);
+      } else {
+        groups.push({ sessionIndex: sIdx, segments: [seg] });
+      }
+    }
+    return groups;
+  }, [filteredSegments]);
+
+  const chunkGroups = useMemo(() => {
+    const chunks = selected?.chunks || [];
+    const map = new Map<number, typeof chunks>();
+    for (const c of chunks) {
+      const sIdx = c.sessionIndex || 1;
+      const arr = map.get(sIdx) || [];
+      arr.push(c);
+      map.set(sIdx, arr);
+    }
+    return [...map.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([sessionIndex, items]) => ({ sessionIndex, chunks: items }));
+  }, [selected?.chunks]);
+
+  const appendTargetInfo = useMemo(() => {
+    if (!appendTargetId) return null;
+    const target =
+      (selected?.id === appendTargetId ? selected : null) ||
+      snapshot?.meetings.find((m) => m.id === appendTargetId) ||
+      null;
+    if (!target) return null;
+    const maxSession = Math.max(
+      target.sessions.reduce((acc, s) => Math.max(acc, s.sessionIndex), 0),
+      target.chunks.reduce((acc, c) => Math.max(acc, c.sessionIndex || 1), 0)
+    );
+    return {
+      meetingId: target.id,
+      title: target.title,
+      nextSessionIndex: maxSession + 1,
+    };
+  }, [appendTargetId, selected, snapshot?.meetings]);
+
+  const isMultiRound =
+    (selected?.sessions?.length || 0) > 1 ||
+    chunkGroups.length > 1 ||
+    segmentGroups.length > 1;
+  const hasSystemAudioTrack = Boolean(selected?.chunks?.some((c) => Boolean(c.systemFile)));
+
+  const handleJumpToTimestamp = useCallback(
+    (seconds: number) => {
+      setDetailTab('transcript');
+      setTranscriptQuery('');
+      const segs = selected?.transcriptSegments || [];
+      if (segs.length === 0) return;
+      let closest = segs[0];
+      let bestDiff = Math.abs(segs[0].startSec - seconds);
+      for (const seg of segs) {
+        const diff = Math.abs(seg.startSec - seconds);
+        if (diff < bestDiff) {
+          closest = seg;
+          bestDiff = diff;
+        }
+      }
+      setHighlightedSegmentSec(closest.startSec);
+      window.setTimeout(() => {
+        const el = document.querySelector(`[data-segment-sec="${closest.startSec}"]`);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 60);
+      window.setTimeout(() => {
+        setHighlightedSegmentSec((prev) => (prev === closest.startSec ? null : prev));
+      }, 3200);
+    },
+    [selected?.transcriptSegments]
+  );
+
+  const handleCopyText = useCallback(
+    (text: string, toastMessage: string) => {
+      void navigator.clipboard?.writeText(text);
+      showToast(toastMessage);
+    },
+    [showToast]
+  );
+
+  if (loading && !snapshot) {
+    return (
+      <div className="ms-shell">
+        <header className="ms-header">
+          <div className="ms-header-left">
+            <span className="ms-header-brand">
+              <WaveformIcon size={15} />
+              Along Meeting
+            </span>
+          </div>
+        </header>
+        <div className="ms-canvas-scroll" aria-busy="true">
+          <div className="ms-canvas" style={{ gap: 14 }}>
+            <div className="ms-skel" style={{ width: 120, height: 12 }} />
+            <div className="ms-skel" style={{ width: '58%', height: 28 }} />
+            <div className="ms-skel" style={{ width: '100%', height: 120 }} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const handleSelectProject = async (targetPath: string): Promise<boolean> => {
+    const next = await runAction('ws', () =>
+      bridge.fetchSnapshot({ projectPath: targetPath })
+    );
+    if (!next) return false;
+    setAppendTargetId(null);
+    setStageMode(next.selectedMeeting && !next.recording.isRecording ? 'meeting' : 'new_session');
+    const name = next.projectPath.split(/[\\/]/).filter(Boolean).pop() || next.projectPath;
+    showToast(`สลับไปโปรเจกต์ ${name} แล้ว`);
+    return true;
+  };
+
+  const handlePickNativeFolder = async () => {
+    setBusyAction('ws');
+    setErrorMsg(null);
+    try {
+      const res = await bridge.pickFolder({ defaultPath: snapshot?.projectPath });
+      if (res.status === 'picked' && res.snapshot) {
+        applySnapshot(res.snapshot);
+        setAppendTargetId(null);
+        setStageMode(
+          res.snapshot.selectedMeeting && !res.snapshot.recording.isRecording
+            ? 'meeting'
+            : 'new_session'
+        );
+        const name = res.snapshot.projectPath.split(/[\\/]/).filter(Boolean).pop() || res.snapshot.projectPath;
+        showToast(`เปิดโปรเจกต์ ${name} แล้ว`);
+      }
+      return { status: res.status, message: res.message };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+      return { status: 'error', message: msg };
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBrowseDirs = async (dirPath?: string) => {
+    setErrorMsg(null);
+    try {
+      return await bridge.browseDirs({
+        dirPath: dirPath || snapshot?.projectPath,
+        currentProjectPath: snapshot?.projectPath,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handleManageProject = async (action: 'pin' | 'unpin' | 'remove', targetPath: string) => {
+    await runAction('ws', () =>
+      bridge.manageProjects({
+        action,
+        projectPath: targetPath,
+        activeProjectPath: snapshot?.projectPath,
+      })
+    );
+  };
+
+  const handleRevealFolder = async (targetPath?: string) => {
+    setErrorMsg(null);
+    try {
+      await bridge.revealFolder({ projectPath: targetPath || snapshot?.projectPath });
+      showToast('เปิดโฟลเดอร์ใน Finder แล้ว');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="ms-shell">
+      {/* Ultra-quiet 42px Header */}
+      <header className="ms-header">
+        <div className="ms-header-left">
+          <button
+            type="button"
+            className="ms-icon-btn"
+            aria-label="เปิดหรือซ่อนรายการประชุม"
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            <SidebarIcon size={15} />
+          </button>
+
+          <span className="ms-header-brand">
+            <WaveformIcon size={15} />
+            Along Meeting
+          </span>
+
+          {stageMode === 'meeting' && selected && (
+            <>
+              <span className="ms-header-sep">/</span>
+              <span className="ms-header-crumb">{selected.title}</span>
+            </>
+          )}
+        </div>
+
+        <div className="ms-header-right">
+          {isRecording && (
+            <button
+              type="button"
+              className="ms-rec-chip"
+              onClick={() => setStageMode('new_session')}
+            >
+              <span className="ms-rec-dot live" />
+              {formatTime(snapshot?.recording.elapsedSec || 0)}
+            </button>
+          )}
+
+          {stageMode === 'meeting' && !isRecording && (
+            <button
+              type="button"
+              className="ms-icon-btn"
+              title="อัดประชุมใหม่"
+              aria-label="อัดประชุมใหม่"
+              onClick={() => {
+                setAppendTargetId(null);
+                setStageMode('new_session');
+              }}
+            >
+              <PlusIcon size={15} />
+            </button>
+          )}
+
+          <ProjectSwitcher
+            projectPath={snapshot?.projectPath || ''}
+            recentProjects={snapshot?.recentProjects || []}
+            isRecording={Boolean(isRecording)}
+            busy={Boolean(busyAction)}
+            onSelectProject={handleSelectProject}
+            onPickNativeFolder={handlePickNativeFolder}
+            onBrowseDirs={handleBrowseDirs}
+            onManageProject={handleManageProject}
+            onRevealFolder={handleRevealFolder}
+          />
+
+          <button
+            type="button"
+            className="ms-icon-btn"
+            aria-label="ตั้งค่า"
+            title={hasSetupNotice ? 'ตั้งค่า (มีรายการแนะนำให้ตรวจสอบ)' : 'ตั้งค่า'}
+            onClick={openSettings}
+          >
+            <SettingsIcon size={14} />
+            {hasSetupNotice && <span className="ms-status-indicator" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Error Strip */}
+      {errorMsg && (
+        <div className="ms-error-strip" role="alert">
+          <span>{errorMsg}</span>
+          <button type="button" className="ms-btn sm" onClick={() => setErrorMsg(null)}>
+            ยกเลิก
+          </button>
+        </div>
+      )}
+
+      {/* Main Split */}
+      <div className="ms-main">
+        <aside className={`ms-sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="คลังประชุม">
+          <div className="ms-sidebar-top">
+            <div className="ms-search-box">
+              <span className="ms-search-icon">
+                <SearchIcon size={12} />
+              </span>
+              <input
+                className="ms-search-input"
+                value={searchMeetings}
+                onChange={(e) => setSearchMeetings(e.target.value)}
+                placeholder="ค้นหา..."
+              />
+            </div>
+            <button
+              type="button"
+              className="ms-icon-btn"
+              title="อัดประชุมใหม่"
+              aria-label="อัดประชุมใหม่"
+              onClick={() => {
+                setAppendTargetId(null);
+                setStageMode('new_session');
+                if (window.innerWidth <= 720) setSidebarOpen(false);
+              }}
+            >
+              <PlusIcon size={15} />
+            </button>
+          </div>
+
+          <div className="ms-list">
+            {filteredMeetings.length === 0 ? (
+              <div className="ms-list-empty">
+                {searchMeetings.trim() ? 'ไม่พบการประชุม' : 'ยังไม่มีบันทึกประชุม'}
+              </div>
+            ) : (
+              filteredMeetings.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`ms-list-item ${
+                    stageMode === 'meeting' && selected?.id === m.id ? 'active' : ''
+                  }`}
+                  onClick={() => void handleSelectMeeting(m.id)}
+                >
+                  <div className="ms-list-item-title">{m.title}</div>
+                  <div className="ms-list-item-sub">
+                    <span
+                      className={`ms-list-dot ${
+                        m.status === 'recording' ? 'rec' : m.hasSummary ? 'done' : ''
+                      }`}
+                    />
+                    <span>{formatDate(m.createdAt)}</span>
+                    <span>·</span>
+                    <span className="ms-ts">{formatTime(m.durationSec)}</span>
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+        </aside>
+
+        <main className="ms-canvas-wrap">
+          <div className="ms-canvas-scroll">
+            {/* Capture / Blank Meeting Page OR Active Recording */}
+            {(isRecording || stageMode === 'new_session' || !selected) && snapshot && (
+              <LiveConsole
+                recording={snapshot.recording}
+                appendTarget={appendTargetInfo}
+                liveRecordingSupported={Boolean(env?.liveRecordingSupported)}
+                needsMacPermissions={Boolean(needsMacPermissions)}
+                micPermission={env?.permissions.micPermission || 'unknown'}
+                screenPermission={Boolean(env?.permissions.screenPermission)}
+                templates={snapshot.templates}
+                bookmarks={
+                  isRecording
+                    ? snapshot.meetings.find((m) => m.id === snapshot.recording.meetingId)?.bookmarks ||
+                      selected?.bookmarks ||
+                      []
+                    : []
+                }
+                busyAction={busyAction}
+                title={newTitle}
+                source={recSource}
+                startMicMuted={startMicMuted}
+                template={recTemplate}
+                language={recLanguage}
+                onTitleChange={setNewTitle}
+                onRenameRecording={(nextTitle) => {
+                  const activeId = snapshot.recording.meetingId || appendTargetInfo?.meetingId;
+                  if (activeId) return handleRenameMeeting(activeId, nextTitle);
+                }}
+                onCancelAppend={() => {
+                  setAppendTargetId(null);
+                  setStageMode('meeting');
+                }}
+                onSourceChange={setRecSource}
+                onStartMicMutedChange={setStartMicMuted}
+                onToggleMicMuted={(muted) =>
+                  void runRecordingControl(
+                    { micMuted: muted, ...(muted ? { micLevel: 0, micDb: -90 } : {}) },
+                    () => bridge.setMicMuted(muted)
+                  )
+                }
+                onTemplateChange={setRecTemplate}
+                onLanguageChange={setRecLanguage}
+                onStartRecording={() => void handleStartRecording()}
+                onPauseRecording={() =>
+                  void runRecordingControl({ state: 'paused' }, () => bridge.pauseRecording())
+                }
+                onResumeRecording={() =>
+                  void runRecordingControl({ state: 'recording' }, () => bridge.resumeRecording())
+                }
+                onStopRecording={() => void handleStopRecording()}
+                onUploadFile={(f) => void handleUploadFile(f)}
+                onImportPath={(p) => void handleImportPath(p)}
+                onAddBookmark={(tag, text) => void handleAddBookmark(tag, text)}
+                onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
+                onRequestPermissions={() => void runAction('perm', () => bridge.permissions('request'))}
+                onOpenSettingsPane={(pane) => void runAction('perm', () => bridge.permissions(pane))}
+                formatTime={formatTime}
+              />
+            )}
+
+            {/* Editorial Meeting Review Document */}
+            {!isRecording && stageMode === 'meeting' && selected && (
+              <div className="ms-canvas">
+                <div className="ms-date-line">
+                  <span>{formatDate(selected.createdAt)}</span>
+                  <span>·</span>
+                  <span className="ms-ts">{formatTime(selected.durationSec)}</span>
+                  {selected.sessions.length > 1 && (
+                    <>
+                      <span>·</span>
+                      <span className="ms-round-badge">{selected.sessions.length} รอบ</span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span>{formatSourceLabel(selected.source)}</span>
+                </div>
+
+                <EditableTitle
+                  key={selected.id}
+                  value={selected.title}
+                  disabled={Boolean(busyAction)}
+                  onSave={(nextTitle) => handleRenameMeeting(selected.id, nextTitle)}
+                />
+
+                {/* Unified Continuous Audio Player & Append Recording Strip */}
+                <UnifiedAudioPlayer
+                  meeting={selected}
+                  projectPath={snapshot?.projectPath}
+                  readAudio={bridge.readAudio}
+                  playRequest={chunkPlayRequest}
+                  onActiveChunkChange={setActiveAudioChunk}
+                  onNotify={showToast}
+                  onError={setErrorMsg}
+                  formatTime={formatTime}
+                  trailingSlot={
+                    <button
+                      type="button"
+                      className="ms-btn sm ms-append-rec-btn"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => handleOpenAppendRecording(selected)}
+                    >
+                      <MicIcon size={12} />
+                      อัดเสียงเพิ่ม
+                    </button>
+                  }
+                />
+
+                {/* Minimalist Editorial Tabs */}
+                <nav className="ms-tabs" role="tablist" aria-label="มุมมองประชุม">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'summary'}
+                    className={`ms-tab ${detailTab === 'summary' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('summary')}
+                  >
+                    สรุปประชุม
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'transcript'}
+                    className={`ms-tab ${detailTab === 'transcript' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('transcript')}
+                  >
+                    บทสนทนา
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'bookmarks'}
+                    className={`ms-tab ${detailTab === 'bookmarks' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('bookmarks')}
+                  >
+                    โน้ต
+                    <span className="ms-tab-num">{selected.bookmarks.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'audio'}
+                    className={`ms-tab ${detailTab === 'audio' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('audio')}
+                  >
+                    ไฟล์เสียง
+                    <span className="ms-tab-num">{selected.chunks.length}</span>
+                  </button>
+                </nav>
+
+                {/* TAB 1: SUMMARY & PIPELINE */}
+                {detailTab === 'summary' && (
+                  <SummaryView
+                    meeting={selected}
+                    templates={snapshot?.templates || []}
+                    transcriptionJob={snapshot?.transcriptionJob}
+                    bgAgentJob={effectiveBgAgentJob}
+                    canAutoDispatchBackground={canAutoDispatchBackground}
+                    selectedEngine={selectedEngine}
+                    summaryTemplate={summaryTemplate}
+                    showReanalyze={showReanalyze}
+                    excludeMicOnTranscribe={excludeMicOnTranscribe}
+                    hasSystemAudioTrack={hasSystemAudioTrack}
+                    busyAction={busyAction}
+                    isTranscribing={Boolean(isTranscribing)}
+                    generatedPrompt={generatedPrompt}
+                    onSelectEngine={setSelectedEngine}
+                    onSelectTemplate={setSummaryTemplate}
+                    onToggleReanalyze={() => setShowReanalyze((v) => !v)}
+                    onExcludeMicChange={setExcludeMicOnTranscribe}
+                    onStartTranscription={(m, force) => void handleStartTranscription(m, force)}
+                    onBuildPrompt={(m, action, label) => void handleBuildPrompt(m, action, label)}
+                    onDismissBgJob={() => {
+                      const targetId = effectiveBgAgentJob?.meetingId;
+                      setBgAgentJob(null);
+                      if (targetId && snapshot?.backgroundAgentJob && bridge.dismissBackgroundJob) {
+                        void bridge
+                          .dismissBackgroundJob({
+                            projectPath: snapshot?.projectPath,
+                            meetingId: targetId,
+                          })
+                          .then((next) => setSnapshot(next))
+                          .catch(() => {
+                            // ignore dismiss error
+                          });
+                      }
+                    }}
+                    onJumpToTimestamp={handleJumpToTimestamp}
+                    onCopyText={handleCopyText}
+                    onExportPdf={(m, includeTx) => void handleExportPdf(m, includeTx)}
+                    onOpenPdf={(m, mode) => void handleOpenPdf(m, mode)}
+                    formatDateTime={formatDateTime}
+                    formatTime={formatTime}
+                  />
+                )}
+
+                {/* TAB 2: TRANSCRIPT & SPEAKERS */}
+                {detailTab === 'transcript' && (
+                  <>
+                    <div className="ms-speaker-inline">
+                      {Object.entries(speakerDraft).map(([key, val]) => (
+                        <label key={key} className="ms-speaker-pair">
+                          <span>{key}:</span>
+                          <input
+                            value={val}
+                            onChange={(e) =>
+                              setSpeakerDraft((prev) => ({ ...prev, [key]: e.target.value }))
+                            }
+                          />
+                        </label>
+                      ))}
+                      <button
+                        type="button"
+                        className="ms-btn sm"
+                        disabled={Boolean(busyAction)}
+                        onClick={() =>
+                          runAction('speakers', () =>
+                            bridge.updateMeta({
+                              projectPath: snapshot?.projectPath,
+                              meetingId: selected.id,
+                              speakers: speakerDraft,
+                            })
+                          ).then((ok) => {
+                            if (ok) showToast('บันทึกชื่อผู้พูดแล้ว');
+                          })
+                        }
+                      >
+                        บันทึก
+                      </button>
+
+                      <div className="ms-search-box" style={{ maxWidth: 200, marginLeft: 'auto' }}>
+                        <span className="ms-search-icon">
+                          <SearchIcon size={12} />
+                        </span>
+                        <input
+                          className="ms-search-input"
+                          value={transcriptQuery}
+                          onChange={(e) => setTranscriptQuery(e.target.value)}
+                          placeholder="ค้นหาคำพูด..."
+                        />
+                      </div>
+                    </div>
+
+                    {filteredSegments.length > 0 ? (
+                      <div className="ms-dialogue">
+                        {segmentGroups.map((group) => {
+                          const sess = sessionMap.get(group.sessionIndex);
+                          return (
+                            <div key={`tx-round-${group.sessionIndex}`} className="ms-round-group">
+                              {isMultiRound && (
+                                <div className="ms-round-divider">
+                                  <span className="ms-round-divider-title">รอบที่ {group.sessionIndex}</span>
+                                  {sess?.recordedAt && <span>{formatDateTime(sess.recordedAt)}</span>}
+                                  {sess?.source && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{formatSourceLabel(sess.source)}</span>
+                                    </>
+                                  )}
+                                  {sess && sess.durationSec > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="ms-ts">{formatTime(sess.durationSec)}</span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                              {group.segments.map((seg, idx) => (
+                                <div
+                                  key={`${group.sessionIndex}-${seg.startSec}-${idx}`}
+                                  data-segment-sec={seg.startSec}
+                                  className={`ms-utterance ${
+                                    highlightedSegmentSec === seg.startSec ? 'highlighted' : ''
+                                  }`}
+                                >
+                                  <span className="ms-ts">{formatTime(seg.startSec)}</span>
+                                  <div>
+                                    <div className="ms-utterance-who">
+                                      {selected.speakers?.[seg.speakerKey] || seg.speakerKey}
+                                    </div>
+                                    <div className="ms-utterance-text">{seg.text}</div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : selected.transcriptMarkdown ? (
+                      <div className="ms-editorial">
+                        <MarkdownView content={selected.transcriptMarkdown} />
+                      </div>
+                    ) : (
+                      <div className="ms-quiet-empty">ยังไม่มีบทสนทนา — กดถอดเสียงในแท็บสรุปประชุมก่อน</div>
+                    )}
+                  </>
+                )}
+
+                {/* TAB 3: BOOKMARKS / NOTES */}
+                {detailTab === 'bookmarks' && (
+                  <div className="ms-notes-canvas">
+                    <div className="ms-note-composer">
+                      <input
+                        className="ms-note-input"
+                        value={bmText}
+                        onChange={(e) => setBmText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && bmText.trim()) {
+                            void handleAddBookmark(bmTag, bmText);
+                            setBmText('');
+                          }
+                        }}
+                        placeholder="เพิ่มโน้ตหรือมติสำคัญ แล้วกด Enter..."
+                      />
+                      <div className="ms-note-toolbar">
+                        <div className="ms-tag-row">
+                          {['note', 'decision', 'action', 'requirement', 'question'].map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              className={`ms-tag-pill ${bmTag === t ? 'active' : ''}`}
+                              onClick={() => setBmTag(t)}
+                            >
+                              {t}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="ms-btn sm primary"
+                          disabled={!bmText.trim() || Boolean(busyAction)}
+                          onClick={() => {
+                            void handleAddBookmark(bmTag, bmText);
+                            setBmText('');
+                          }}
+                        >
+                          บันทึก
+                        </button>
+                      </div>
+                    </div>
+
+                    {selected.bookmarks.length === 0 ? (
+                      <div className="ms-quiet-empty">ยังไม่มีโน้ตที่ปักหมุดไว้</div>
+                    ) : (
+                      <div className="ms-timeline">
+                        {selected.bookmarks.map((bm) => (
+                          <div key={bm.id} className="ms-timeline-row">
+                            <span className="ms-ts">{bm.timestamp}</span>
+                            <div className="ms-timeline-body">
+                              {isMultiRound && bm.sessionIndex && (
+                                <span className="ms-round-badge sm" style={{ marginRight: 6 }}>
+                                  รอบ {bm.sessionIndex}
+                                </span>
+                              )}
+                              <span className="ms-tag-text">{bm.tag}</span>
+                              {bm.text}
+                            </div>
+                            <button
+                              type="button"
+                              className="ms-icon-btn"
+                              aria-label="ลบโน้ต"
+                              onClick={() => void handleDeleteBookmark(bm.id)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB 4: AUDIO & STORAGE */}
+                {detailTab === 'audio' && (
+                  <div style={{ marginTop: 14 }}>
+                    <div className="ms-audio-toolbar">
+                      <input
+                        ref={audioTabFileRef}
+                        type="file"
+                        accept=".m4a,.mp3,.wav,.ogg,.webm,.flac,.aac"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleUploadFile(file, selected.id);
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ms-btn sm primary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => handleOpenAppendRecording(selected)}
+                      >
+                        <MicIcon size={12} />
+                        อัดเสียงเพิ่ม
+                      </button>
+                      <button
+                        type="button"
+                        className="ms-btn sm"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => audioTabFileRef.current?.click()}
+                      >
+                        <UploadIcon size={12} />
+                        นำเข้าไฟล์เสียงเพิ่ม
+                      </button>
+                      <button
+                        type="button"
+                        className="ms-btn sm"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => setShowAudioTabPath((v) => !v)}
+                      >
+                        <FolderIcon size={12} />
+                        Path
+                      </button>
+                    </div>
+
+                    {showAudioTabPath && (
+                      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                        <input
+                          aria-label="Path ไฟล์เสียงเพิ่มเติม"
+                          className="ms-input mono"
+                          value={audioTabPathDraft}
+                          onChange={(e) => setAudioTabPathDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && audioTabPathDraft.trim()) {
+                              void handleImportPath(audioTabPathDraft.trim(), selected.id);
+                              setAudioTabPathDraft('');
+                              setShowAudioTabPath(false);
+                            }
+                          }}
+                          placeholder="/Users/.../part-2.m4a"
+                        />
+                        <button
+                          type="button"
+                          className="ms-btn sm primary"
+                          disabled={!audioTabPathDraft.trim() || Boolean(busyAction)}
+                          onClick={() => {
+                            if (!audioTabPathDraft.trim()) return;
+                            void handleImportPath(audioTabPathDraft.trim(), selected.id);
+                            setAudioTabPathDraft('');
+                            setShowAudioTabPath(false);
+                          }}
+                        >
+                          นำเข้า
+                        </button>
+                      </div>
+                    )}
+
+                    {chunkGroups.length === 0 ? (
+                      <div className="ms-quiet-empty">ไม่มีไฟล์เสียงแนบอยู่ (คงไฟล์ Markdown ไว้ครบถ้วน)</div>
+                    ) : (
+                      chunkGroups.map((group) => {
+                        const sess = sessionMap.get(group.sessionIndex);
+                        return (
+                          <div key={`audio-round-${group.sessionIndex}`} className="ms-round-group">
+                            <div className="ms-round-divider">
+                              <span className="ms-round-divider-title">รอบที่ {group.sessionIndex}</span>
+                              {sess?.recordedAt && <span>{formatDateTime(sess.recordedAt)}</span>}
+                              {sess?.source && (
+                                <>
+                                  <span>·</span>
+                                  <span>{formatSourceLabel(sess.source)}</span>
+                                </>
+                              )}
+                              {sess && sess.durationSec > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span className="ms-ts">{formatTime(sess.durationSec)}</span>
+                                </>
+                              )}
+                            </div>
+
+                            {group.chunks.map((c) => {
+                              const playable = resolvePrimaryAudioFile(c);
+                              const isUntranscribed = selected.untranscribedChunkIndices.includes(c.chunkIndex);
+                              const isCurrentChunk = activeAudioChunk.chunkIndex === c.chunkIndex;
+                              const isChunkPlaying = isCurrentChunk && activeAudioChunk.isPlaying;
+                              const isChunkLoading = isCurrentChunk && activeAudioChunk.isLoading;
+                              return (
+                                <div key={c.chunkIndex} className="ms-audio-row">
+                                  <div>
+                                    <div style={{ fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                      <span>
+                                        Chunk #{c.chunkIndex}{' '}
+                                        <span className="ms-ts">
+                                          ({formatTime(c.startSec)}–{formatTime(c.endSec)})
+                                        </span>
+                                      </span>
+                                      {isUntranscribed && (
+                                        <span className="ms-round-badge sm pending">รอถอดเสียง</span>
+                                      )}
+                                    </div>
+                                    <div style={{ fontSize: 11.5, color: 'var(--ms-ink-3)' }}>
+                                      {[c.mixFile, c.micFile, c.systemFile, c.importFile]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  </div>
+                                  {playable && selected.hasAudioFiles && (
+                                    <button
+                                      type="button"
+                                      className={`ms-btn sm ${isCurrentChunk ? 'primary' : ''}`}
+                                      disabled={Boolean(busyAction)}
+                                      onClick={() => handlePlayChunk(c.chunkIndex)}
+                                    >
+                                      {isChunkPlaying ? <PauseIcon size={11} /> : <PlayIcon size={11} />}
+                                      {isChunkLoading
+                                        ? 'กำลังโหลด...'
+                                        : isChunkPlaying
+                                          ? 'กำลังเล่น'
+                                          : 'เล่น'}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })
+                    )}
+
+                    <div className="ms-section-block" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                      <span style={{ fontSize: 12, color: 'var(--ms-ink-3)' }}>
+                        ขนาดไฟล์เสียง {formatBytes(selected.audioTotalBytes)} · กัน Git อัตโนมัติใน .gitignore
+                      </span>
+                      <div style={{ display: 'inline-flex', gap: 8 }}>
+                        {confirmAction === 'audio' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="ms-btn sm danger"
+                              onClick={() =>
+                                runAction('del-audio', () =>
+                                  bridge.deleteAudio({
+                                    projectPath: snapshot?.projectPath,
+                                    meetingId: selected.id,
+                                  })
+                                ).then((ok) => {
+                                  if (ok) {
+                                    setChunkPlayRequest(null);
+                                    setConfirmAction(null);
+                                    showToast('ลบไฟล์เสียงดิบแล้ว');
+                                  }
+                                })
+                              }
+                            >
+                              ยืนยันลบเสียง
+                            </button>
+                            <button type="button" className="ms-btn sm" onClick={() => setConfirmAction(null)}>
+                              ยกเลิก
+                            </button>
+                          </>
+                        ) : confirmAction === 'meeting' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="ms-btn sm danger"
+                              onClick={() =>
+                                runAction('del-meeting', () =>
+                                  bridge.deleteMeeting({
+                                    projectPath: snapshot?.projectPath,
+                                    meetingId: selected.id,
+                                  })
+                                ).then((ok) => {
+                                  if (ok) {
+                                    setChunkPlayRequest(null);
+                                    setConfirmAction(null);
+                                    showToast('ลบการประชุมแล้ว');
+                                  }
+                                })
+                              }
+                            >
+                              ยืนยันลบทั้งหมด
+                            </button>
+                            <button type="button" className="ms-btn sm" onClick={() => setConfirmAction(null)}>
+                              ยกเลิก
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {selected.hasAudioFiles && (
+                              <button
+                                type="button"
+                                className="ms-btn sm danger-text"
+                                onClick={() => setConfirmAction('audio')}
+                              >
+                                ลบเฉพาะไฟล์เสียง
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="ms-btn sm danger-text"
+                              onClick={() => setConfirmAction('meeting')}
+                            >
+                              ลบประชุมนี้
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {showSettings && (
+        <SettingsModal
+          draft={cfgDraft}
+          platform={env?.platform || 'darwin'}
+          micPermission={env?.permissions.micPermission || 'unknown'}
+          screenPermission={Boolean(env?.permissions.screenPermission)}
+          detectedWhisperBinary={snapshot?.config.detectedWhisperBinary}
+          detectedWhisperModel={snapshot?.config.detectedWhisperModel}
+          detectedPdfBrowser={snapshot?.config.detectedPdfBrowser}
+          busy={Boolean(busyAction)}
+          onChange={setCfgDraft}
+          onPermissions={(action) => void runAction('perm', () => bridge.permissions(action))}
+          onPickLogo={() => void handlePickLogo()}
+          onSave={() =>
+            void runAction('settings', () => bridge.updateConfig({ ...cfgDraft })).then((ok) => {
+              if (ok) {
+                setShowSettings(false);
+                showToast('บันทึกการตั้งค่าแล้ว');
+              }
+            })
+          }
+          onCancel={() => setShowSettings(false)}
+        />
+      )}
+
+      {toast && (
+        <div className="ms-toast" role="status">
+          <CheckIcon size={13} />
+          <span>{toast}</span>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,12 @@
+{
+  "name": "along-meeting",
+  "displayName": "Along Meeting",
+  "version": "1.0.0",
+  "description": "Standalone Meeting Recorder, Transcriber & Summarizer MCP App (macOS Dual-Channel System Audio + Mic, audio import, Local Offline Whisper / Antigravity Native / Gemini STT, Multi-Template MOM, and optional handoff to PRD, PM Workspace, ClickUp, or Google Sheets).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "เปิด Along Meeting เพื่ออัดเสียงประชุม (System Audio + Mic) หรือนำเข้าไฟล์เสียง",
+    "ถอดเสียงและสรุปการประชุมล่าสุดใน docs/meetings/ พร้อม Action Items",
+    "ดึง Action Items จากสรุปประชุมล่าสุดมาแสดง Preview เพื่อส่งต่อเข้างาน"
+  ]
+}

@@ -1,0 +1,12 @@
+node_modules/
+apps/meeting-studio/node_modules/
+scripts/meeting/bin/*
+!scripts/meeting/bin/meeting-audio-capture
+!scripts/meeting/bin/whisper-cli
+docs/meetings/**/audio/
+*.m4a
+*.wav
+*.mp3
+*.ogg
+*.webm
+*.DS_Store

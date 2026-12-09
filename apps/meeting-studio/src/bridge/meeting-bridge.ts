@@ -1,0 +1,262 @@
+import type { z } from 'zod';
+import {
+  AudioPlaybackSchema,
+  BrowseDirsResultSchema,
+  BuiltPromptSchema,
+  DispatchBackgroundResultSchema,
+  ExportPdfResultSchema,
+  MeetingSnapshotSchema,
+  PickFolderResultSchema,
+  PickLogoResultSchema,
+  RevealFolderResultSchema,
+  type AudioPlayback,
+  type BrowseDirsResult,
+  type BuiltPrompt,
+  type DispatchBackgroundResult,
+  type ExportPdfResult,
+  type MeetingSnapshot,
+  type PickFolderResult,
+  type PickLogoResult,
+  type RevealFolderResult,
+} from '../schema/meeting-schema';
+
+export interface HostAppLike {
+  callServerTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<{
+    isError?: boolean;
+    structuredContent?: unknown;
+    content?: Array<{ type: string; text?: string }>;
+  }>;
+  sendMessage?(params: {
+    role: 'user';
+    content: Array<{ type: 'text'; text: string }>;
+    _meta?: Record<string, unknown>;
+  }): Promise<{ isError?: boolean; [key: string]: unknown }>;
+  getHostCapabilities?(): Record<string, unknown> | undefined;
+}
+
+async function callTypedTool<T>(
+  app: HostAppLike,
+  name: string,
+  args: Record<string, unknown>,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>
+): Promise<T> {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res.isError) {
+    const errText = res.content?.find((c) => c.type === 'text')?.text || `Tool ${name} failed`;
+    throw new Error(errText);
+  }
+  const parsed = schema.safeParse(res.structuredContent);
+  if (!parsed.success) {
+    throw new Error(`Invalid response from ${name}: ${parsed.error.message}`);
+  }
+  return parsed.data;
+}
+
+export interface SendChatPromptOptions {
+  target?: 'current' | 'new';
+}
+
+export interface SendChatPromptResult {
+  ok: boolean;
+  conversationId?: string;
+}
+
+export interface MeetingBridge {
+  fetchSnapshot(params: { projectPath?: string; meetingId?: string }): Promise<MeetingSnapshot>;
+  startRecording(params: {
+    projectPath?: string;
+    meetingId?: string;
+    title: string;
+    template: string;
+    source: string;
+    language: string;
+    chunkSeconds?: number;
+    startMicMuted?: boolean;
+  }): Promise<MeetingSnapshot>;
+  setMicMuted(muted: boolean): Promise<MeetingSnapshot>;
+  pauseRecording(): Promise<MeetingSnapshot>;
+  resumeRecording(): Promise<MeetingSnapshot>;
+  stopRecording(): Promise<MeetingSnapshot>;
+  importAudio(params: {
+    projectPath?: string;
+    meetingId?: string;
+    sourceFilePath?: string;
+    base64Data?: string;
+    fileName?: string;
+    title?: string;
+    template?: string;
+    language?: string;
+  }): Promise<MeetingSnapshot>;
+  addBookmark(params: {
+    projectPath?: string;
+    meetingId: string;
+    timeSec?: number;
+    text: string;
+    tag: string;
+  }): Promise<MeetingSnapshot>;
+  deleteBookmark(params: { projectPath?: string; meetingId: string; bookmarkId: string }): Promise<MeetingSnapshot>;
+  updateMeta(params: {
+    projectPath?: string;
+    meetingId: string;
+    title?: string;
+    template?: string;
+    language?: string;
+    speakers?: Record<string, string>;
+  }): Promise<MeetingSnapshot>;
+  startTranscription(params: {
+    projectPath?: string;
+    meetingId: string;
+    engine: string;
+    language?: string;
+    template?: string;
+    forceRetranscribe?: boolean;
+    excludeMic?: boolean;
+  }): Promise<MeetingSnapshot>;
+  buildPrompt(params: {
+    projectPath?: string;
+    meetingId: string;
+    action: 'summarize' | 'native_analyze';
+    template?: string;
+    customInstructions?: string;
+  }): Promise<BuiltPrompt>;
+  readAudio(params: { projectPath?: string; meetingId: string; fileName: string }): Promise<AudioPlayback>;
+  deleteAudio(params: { projectPath?: string; meetingId: string }): Promise<MeetingSnapshot>;
+  deleteMeeting(params: { projectPath?: string; meetingId: string }): Promise<MeetingSnapshot>;
+  updateConfig(patch: Record<string, unknown>): Promise<MeetingSnapshot>;
+  permissions(action: 'check' | 'request' | 'open_mic' | 'open_screen'): Promise<MeetingSnapshot>;
+  pickFolder(params?: { defaultPath?: string; prompt?: string }): Promise<PickFolderResult>;
+  browseDirs(params?: { dirPath?: string; currentProjectPath?: string; showHidden?: boolean }): Promise<BrowseDirsResult>;
+  manageProjects(params: {
+    action: 'pin' | 'unpin' | 'remove';
+    projectPath: string;
+    activeProjectPath?: string;
+  }): Promise<MeetingSnapshot>;
+  revealFolder(params?: { projectPath?: string }): Promise<RevealFolderResult>;
+  exportPdf?(params: {
+    projectPath?: string;
+    meetingId: string;
+    includeTranscript?: boolean;
+  }): Promise<ExportPdfResult>;
+  openPdf?(params: {
+    projectPath?: string;
+    meetingId: string;
+    mode?: 'open' | 'reveal';
+  }): Promise<RevealFolderResult>;
+  pickLogo?(params?: { defaultPath?: string }): Promise<PickLogoResult>;
+  dispatchBackground?(params: {
+    projectPath?: string;
+    meetingId: string;
+    prompt: string;
+    title?: string;
+    label?: string;
+    baselineSummaryUpdatedAt?: string | null;
+    model?: string;
+  }): Promise<DispatchBackgroundResult>;
+  dismissBackgroundJob?(params: {
+    projectPath?: string;
+    meetingId: string;
+  }): Promise<MeetingSnapshot>;
+  canSendMessage(): boolean;
+  sendChatPrompt(text: string, options?: SendChatPromptOptions): Promise<SendChatPromptResult>;
+}
+
+export function createMeetingBridge(app: HostAppLike | null, hostReady = true): MeetingBridge {
+  const requireApp = () => {
+    if (!app) throw new Error('MCP host is not connected');
+    return app;
+  };
+
+  return {
+    fetchSnapshot: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_snapshot', params, MeetingSnapshotSchema),
+    startRecording: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_start_recording', params, MeetingSnapshotSchema),
+    setMicMuted: (muted) =>
+      callTypedTool(requireApp(), 'app_meeting_set_mic_muted', { muted }, MeetingSnapshotSchema),
+    pauseRecording: () =>
+      callTypedTool(requireApp(), 'app_meeting_pause_recording', {}, MeetingSnapshotSchema),
+    resumeRecording: () =>
+      callTypedTool(requireApp(), 'app_meeting_resume_recording', {}, MeetingSnapshotSchema),
+    stopRecording: () =>
+      callTypedTool(requireApp(), 'app_meeting_stop_recording', {}, MeetingSnapshotSchema),
+    importAudio: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_import_audio', params, MeetingSnapshotSchema),
+    addBookmark: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_add_bookmark', params, MeetingSnapshotSchema),
+    deleteBookmark: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_delete_bookmark', params, MeetingSnapshotSchema),
+    updateMeta: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_update_meta', params, MeetingSnapshotSchema),
+    startTranscription: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_start_transcription', params, MeetingSnapshotSchema),
+    buildPrompt: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_build_prompt', params, BuiltPromptSchema),
+    readAudio: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_read_audio', params, AudioPlaybackSchema),
+    deleteAudio: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_delete_audio', params, MeetingSnapshotSchema),
+    deleteMeeting: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_delete', params, MeetingSnapshotSchema),
+    updateConfig: (patch) =>
+      callTypedTool(requireApp(), 'app_meeting_update_config', patch, MeetingSnapshotSchema),
+    permissions: (action) =>
+      callTypedTool(requireApp(), 'app_meeting_permissions', { action }, MeetingSnapshotSchema),
+    pickFolder: (params = {}) =>
+      callTypedTool(requireApp(), 'app_meeting_pick_folder', params, PickFolderResultSchema),
+    browseDirs: (params = {}) =>
+      callTypedTool(requireApp(), 'app_meeting_browse_dirs', params, BrowseDirsResultSchema),
+    manageProjects: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_manage_projects', params, MeetingSnapshotSchema),
+    revealFolder: (params = {}) =>
+      callTypedTool(requireApp(), 'app_meeting_reveal_folder', params, RevealFolderResultSchema),
+    exportPdf: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_export_pdf', params, ExportPdfResultSchema),
+    openPdf: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_open_pdf', params, RevealFolderResultSchema),
+    pickLogo: (params = {}) =>
+      callTypedTool(requireApp(), 'app_meeting_pick_logo', params, PickLogoResultSchema),
+    dispatchBackground: (params) =>
+      callTypedTool(
+        requireApp(),
+        'app_meeting_dispatch_background',
+        params,
+        DispatchBackgroundResultSchema
+      ),
+    dismissBackgroundJob: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_dismiss_bg_job', params, MeetingSnapshotSchema),
+    canSendMessage: () => {
+      if (!hostReady || !app || typeof app.sendMessage !== 'function') return false;
+      if (typeof app.getHostCapabilities === 'function') {
+        const caps = app.getHostCapabilities();
+        if (!caps) return false;
+        return Boolean(caps.message);
+      }
+      return true;
+    },
+    sendChatPrompt: async (text, options) => {
+      if (!app || typeof app.sendMessage !== 'function') return { ok: false };
+      try {
+        const isBackground = options?.target === 'new';
+        const res = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text }],
+          ...(isBackground
+            ? { _meta: { 'com.google.antigravity/message': { target: 'new' } } }
+            : {}),
+        });
+        if (res?.isError) return { ok: false };
+        const meta = res?._meta as Record<string, unknown> | undefined;
+        const agyMeta = meta?.['com.google.antigravity/message'] as
+          | { conversationId?: unknown }
+          | undefined;
+        const conversationId =
+          typeof agyMeta?.conversationId === 'string' && agyMeta.conversationId
+            ? agyMeta.conversationId
+            : undefined;
+        return conversationId ? { ok: true, conversationId } : { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    },
+  };
+}
