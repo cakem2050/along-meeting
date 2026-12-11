@@ -77,6 +77,7 @@ export interface MeetingBridge {
     language: string;
     chunkSeconds?: number;
     startMicMuted?: boolean;
+    groupId?: string | null;
   }): Promise<MeetingSnapshot>;
   setMicMuted(muted: boolean): Promise<MeetingSnapshot>;
   pauseRecording(): Promise<MeetingSnapshot>;
@@ -91,6 +92,7 @@ export interface MeetingBridge {
     title?: string;
     template?: string;
     language?: string;
+    groupId?: string | null;
   }): Promise<MeetingSnapshot>;
   addBookmark(params: {
     projectPath?: string;
@@ -106,8 +108,27 @@ export interface MeetingBridge {
     title?: string;
     template?: string;
     language?: string;
+    groupId?: string | null;
+    pinned?: boolean;
     speakers?: Record<string, string>;
     clearError?: boolean;
+    selectedMeetingId?: string;
+  }): Promise<MeetingSnapshot>;
+  manageGroups?(params: {
+    action: 'create' | 'update' | 'delete' | 'reorder';
+    projectPath?: string;
+    meetingId?: string;
+    groupId?: string;
+    name?: string;
+    color?: string;
+    orderedIds?: string[];
+  }): Promise<MeetingSnapshot>;
+  bulkUpdateMeetings?(params: {
+    projectPath?: string;
+    meetingIds: string[];
+    groupId?: string | null;
+    pinned?: boolean;
+    selectedMeetingId?: string;
   }): Promise<MeetingSnapshot>;
   startTranscription(params: {
     projectPath?: string;
@@ -131,7 +152,11 @@ export interface MeetingBridge {
   }): Promise<BuiltPrompt>;
   readAudio(params: { projectPath?: string; meetingId: string; fileName: string }): Promise<AudioPlayback>;
   deleteAudio(params: { projectPath?: string; meetingId: string }): Promise<MeetingSnapshot>;
-  deleteMeeting(params: { projectPath?: string; meetingId: string }): Promise<MeetingSnapshot>;
+  deleteMeeting(params: {
+    projectPath?: string;
+    meetingId: string;
+    selectedMeetingId?: string;
+  }): Promise<MeetingSnapshot>;
   updateConfig(patch: Record<string, unknown>): Promise<MeetingSnapshot>;
   permissions(action: 'check' | 'request' | 'open_mic' | 'open_screen'): Promise<MeetingSnapshot>;
   pickFolder(params?: { defaultPath?: string; prompt?: string }): Promise<PickFolderResult>;
@@ -208,6 +233,10 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       callTypedTool(requireApp(), 'app_meeting_delete_bookmark', params, MeetingSnapshotSchema),
     updateMeta: (params) =>
       callTypedTool(requireApp(), 'app_meeting_update_meta', params, MeetingSnapshotSchema),
+    manageGroups: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_manage_groups', params, MeetingSnapshotSchema),
+    bulkUpdateMeetings: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_bulk_update', params, MeetingSnapshotSchema),
     startTranscription: (params) =>
       callTypedTool(requireApp(), 'app_meeting_start_transcription', params, MeetingSnapshotSchema),
     cancelTranscription: (params) =>

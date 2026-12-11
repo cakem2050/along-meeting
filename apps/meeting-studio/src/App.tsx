@@ -10,6 +10,7 @@ import {
   FolderIcon,
   MicIcon,
   PauseIcon,
+  PinIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
@@ -23,6 +24,7 @@ import { resolvePrimaryAudioFile } from './audio/playlist';
 import { EditableTitle } from './components/EditableTitle';
 import { LiveConsole } from './components/LiveConsole';
 import { MarkdownView } from './components/MarkdownView';
+import { MeetingSidebar } from './components/MeetingSidebar';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SettingsModal, type SettingsDraft } from './components/SettingsModal';
 import { SummaryView, type BgAgentJobState } from './components/SummaryView';
@@ -34,6 +36,7 @@ import {
 import { buildDemoSnapshot, createDemoBridge } from './demo-fixture';
 import {
   MeetingSnapshotSchema,
+  type GroupColor,
   type MeetingItem,
   type MeetingSnapshot,
 } from './schema/meeting-schema';
@@ -129,7 +132,6 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
       ? 'meeting'
       : 'new_session'
   );
-  const [searchMeetings, setSearchMeetings] = useState('');
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(
     effectiveInitial?.selectedMeeting?.id || null
   );
@@ -146,6 +148,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const [startMicMuted, setStartMicMuted] = useState(false);
   const [recTemplate, setRecTemplate] = useState(effectiveInitial?.config.defaultTemplate || 'general_mom');
   const [recLanguage, setRecLanguage] = useState(effectiveInitial?.config.defaultLanguage || 'th');
+  const [recGroupId, setRecGroupId] = useState<string | null>(null);
   const [excludeMicOnTranscribe, setExcludeMicOnTranscribe] = useState(false);
 
   // Analysis & review state
@@ -521,6 +524,13 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     );
   };
 
+  const handleNewMeeting = (groupId?: string | null) => {
+    setAppendTargetId(null);
+    setRecGroupId(groupId ?? null);
+    setStageMode('new_session');
+    if (window.innerWidth <= 720) setSidebarOpen(false);
+  };
+
   const handleOpenAppendRecording = (meeting: MeetingItem) => {
     setAppendTargetId(meeting.id);
     setRecSource(
@@ -545,6 +555,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         template: recTemplate,
         source: recSource,
         language: recLanguage,
+        ...(!targetId && recGroupId ? { groupId: recGroupId } : {}),
         ...(startMicMuted && (recSource === 'both' || recSource === 'mic')
           ? { startMicMuted: true }
           : {}),
@@ -552,6 +563,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     );
     if (res) {
       setNewTitle('');
+      setRecGroupId(null);
       setAppendTargetId(null);
       setStageMode('new_session');
     }
@@ -586,9 +598,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         title: effectiveMeetingId ? undefined : newTitle.trim() || undefined,
         template: recTemplate,
         language: recLanguage,
+        ...(!effectiveMeetingId && recGroupId ? { groupId: recGroupId } : {}),
       });
       applySnapshot(next);
       setNewTitle('');
+      setRecGroupId(null);
       setAppendTargetId(null);
       setStageMode('meeting');
       if (window.innerWidth <= 720) setSidebarOpen(false);
@@ -610,10 +624,12 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         title: effectiveMeetingId ? undefined : newTitle.trim() || undefined,
         template: recTemplate,
         language: recLanguage,
+        ...(!effectiveMeetingId && recGroupId ? { groupId: recGroupId } : {}),
       })
     );
     if (next) {
       setNewTitle('');
+      setRecGroupId(null);
       setAppendTargetId(null);
       setStageMode('meeting');
       showToast(effectiveMeetingId ? 'เพิ่มไฟล์เสียงรอบใหม่แล้ว' : 'นำเข้าไฟล์เสียงแล้ว');
@@ -649,14 +665,169 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const handleRenameMeeting = async (meetingId: string, nextTitle: string) => {
     const clean = nextTitle.trim();
     if (!meetingId || !clean) return;
+    const preserveSelected =
+      snapshot?.selectedMeeting && snapshot.selectedMeeting.id !== meetingId
+        ? snapshot.selectedMeeting.id
+        : undefined;
     const ok = await runAction('rename', () =>
       bridge.updateMeta({
         projectPath: snapshot?.projectPath,
         meetingId,
         title: clean,
+        ...(preserveSelected ? { selectedMeetingId: preserveSelected } : {}),
       })
     );
     if (ok) showToast('เปลี่ยนชื่อการประชุมแล้ว');
+  };
+
+  const handleMoveMeeting = async (meetingId: string, groupId: string | null) => {
+    const preserveSelected =
+      snapshot?.selectedMeeting && snapshot.selectedMeeting.id !== meetingId
+        ? snapshot.selectedMeeting.id
+        : undefined;
+    const ok = await runAction('move_group', () =>
+      bridge.updateMeta({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        groupId,
+        ...(preserveSelected ? { selectedMeetingId: preserveSelected } : {}),
+      })
+    );
+    if (ok) {
+      const targetName = groupId
+        ? ok.groups.find((g) => g.id === groupId)?.name
+        : null;
+      showToast(targetName ? `ย้ายเข้ากลุ่ม "${targetName}" แล้ว` : 'ย้ายไป "ยังไม่จัดกลุ่ม" แล้ว');
+    }
+  };
+
+  const handleTogglePinMeeting = async (meetingId: string, pinned: boolean) => {
+    const preserveSelected =
+      snapshot?.selectedMeeting && snapshot.selectedMeeting.id !== meetingId
+        ? snapshot.selectedMeeting.id
+        : undefined;
+    const ok = await runAction('pin_meeting', () =>
+      bridge.updateMeta({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        pinned,
+        ...(preserveSelected ? { selectedMeetingId: preserveSelected } : {}),
+      })
+    );
+    if (ok) showToast(pinned ? 'ปักหมุดการประชุมแล้ว' : 'ถอนหมุดการประชุมแล้ว');
+  };
+
+  const handleDeleteMeetingById = async (meetingId: string) => {
+    const preserveSelected =
+      snapshot?.selectedMeeting && snapshot.selectedMeeting.id !== meetingId
+        ? snapshot.selectedMeeting.id
+        : undefined;
+    const ok = await runAction('del-meeting', () =>
+      bridge.deleteMeeting({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        ...(preserveSelected ? { selectedMeetingId: preserveSelected } : {}),
+      })
+    );
+    if (ok) {
+      if (!preserveSelected) {
+        setChunkPlayRequest(null);
+        setConfirmAction(null);
+      }
+      showToast('ลบการประชุมแล้ว');
+    }
+  };
+
+  const handleCreateGroup = async (name: string, color: GroupColor) => {
+    if (!bridge.manageGroups) return;
+    const ok = await runAction('group_create', () =>
+      bridge.manageGroups!({
+        action: 'create',
+        projectPath: snapshot?.projectPath,
+        meetingId: selectedMeetingId || undefined,
+        name,
+        color,
+      })
+    );
+    if (ok) showToast(`สร้างกลุ่ม "${name}" แล้ว`);
+  };
+
+  const handleUpdateGroup = async (
+    groupId: string,
+    patch: { name?: string; color?: GroupColor }
+  ) => {
+    if (!bridge.manageGroups) return;
+    const ok = await runAction('group_update', () =>
+      bridge.manageGroups!({
+        action: 'update',
+        projectPath: snapshot?.projectPath,
+        meetingId: selectedMeetingId || undefined,
+        groupId,
+        ...patch,
+      })
+    );
+    if (ok) showToast('อัปเดตกลุ่มแล้ว');
+  };
+
+  const handleDeleteGroup = async (groupId: string) => {
+    if (!bridge.manageGroups) return;
+    const ok = await runAction('group_delete', () =>
+      bridge.manageGroups!({
+        action: 'delete',
+        projectPath: snapshot?.projectPath,
+        meetingId: selectedMeetingId || undefined,
+        groupId,
+      })
+    );
+    if (ok) {
+      if (recGroupId === groupId) setRecGroupId(null);
+      showToast('ลบกลุ่มแล้ว (การประชุมถูกย้ายไปยังไม่จัดกลุ่ม)');
+    }
+  };
+
+  const handleReorderGroups = async (orderedIds: string[]) => {
+    if (!bridge.manageGroups) return;
+    await runAction('group_reorder', () =>
+      bridge.manageGroups!({
+        action: 'reorder',
+        projectPath: snapshot?.projectPath,
+        meetingId: selectedMeetingId || undefined,
+        orderedIds,
+      })
+    );
+  };
+
+  const handleBulkUpdate = async (
+    meetingIds: string[],
+    patch: { groupId?: string | null; pinned?: boolean }
+  ) => {
+    if (!bridge.bulkUpdateMeetings || meetingIds.length === 0) return;
+    const ok = await runAction('bulk_update', () =>
+      bridge.bulkUpdateMeetings!({
+        projectPath: snapshot?.projectPath,
+        meetingIds,
+        ...patch,
+        selectedMeetingId: selectedMeetingId || undefined,
+      })
+    );
+    if (ok) {
+      if (patch.groupId !== undefined) {
+        const grpName = patch.groupId
+          ? ok.groups.find((g) => g.id === patch.groupId)?.name
+          : null;
+        showToast(
+          grpName
+            ? `ย้าย ${meetingIds.length} รายการเข้ากลุ่ม "${grpName}" แล้ว`
+            : `ย้าย ${meetingIds.length} รายการไปยังไม่จัดกลุ่มแล้ว`
+        );
+      } else if (typeof patch.pinned === 'boolean') {
+        showToast(
+          patch.pinned
+            ? `ปักหมุด ${meetingIds.length} รายการแล้ว`
+            : `ถอนหมุด ${meetingIds.length} รายการแล้ว`
+        );
+      }
+    }
   };
 
   const handleSetupAgy = async (action: 'auto' | 'login' | 'check' = 'auto') => {
@@ -1060,14 +1231,12 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     }
   };
 
-  const filteredMeetings = useMemo(() => {
-    const list = snapshot?.meetings || [];
-    const q = searchMeetings.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((m) => m.title.toLowerCase().includes(q));
-  }, [snapshot?.meetings, searchMeetings]);
-
   const selected = snapshot?.selectedMeeting || null;
+  const groups = useMemo(() => snapshot?.groups || [], [snapshot?.groups]);
+  const selectedGroup = useMemo(
+    () => (selected?.groupId ? groups.find((g) => g.id === selected.groupId) || null : null),
+    [selected?.groupId, groups]
+  );
   const env = snapshot?.environment;
   const needsAudioPermissions =
     (env?.platform === 'darwin' &&
@@ -1324,10 +1493,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
               className="ms-icon-btn"
               title="อัดประชุมใหม่"
               aria-label="อัดประชุมใหม่"
-              onClick={() => {
-                setAppendTargetId(null);
-                setStageMode('new_session');
-              }}
+              onClick={() => handleNewMeeting(selected?.groupId ?? null)}
             >
               <PlusIcon size={15} />
             </button>
@@ -1370,65 +1536,28 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
 
       {/* Main Split */}
       <div className="ms-main">
-        <aside className={`ms-sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="คลังประชุม">
-          <div className="ms-sidebar-top">
-            <div className="ms-search-box">
-              <span className="ms-search-icon">
-                <SearchIcon size={12} />
-              </span>
-              <input
-                className="ms-search-input"
-                value={searchMeetings}
-                onChange={(e) => setSearchMeetings(e.target.value)}
-                placeholder="ค้นหา..."
-              />
-            </div>
-            <button
-              type="button"
-              className="ms-icon-btn"
-              title="อัดประชุมใหม่"
-              aria-label="อัดประชุมใหม่"
-              onClick={() => {
-                setAppendTargetId(null);
-                setStageMode('new_session');
-                if (window.innerWidth <= 720) setSidebarOpen(false);
-              }}
-            >
-              <PlusIcon size={15} />
-            </button>
-          </div>
-
-          <div className="ms-list">
-            {filteredMeetings.length === 0 ? (
-              <div className="ms-list-empty">
-                {searchMeetings.trim() ? 'ไม่พบการประชุม' : 'ยังไม่มีบันทึกประชุม'}
-              </div>
-            ) : (
-              filteredMeetings.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`ms-list-item ${
-                    stageMode === 'meeting' && selected?.id === m.id ? 'active' : ''
-                  }`}
-                  onClick={() => void handleSelectMeeting(m.id)}
-                >
-                  <div className="ms-list-item-title">{m.title}</div>
-                  <div className="ms-list-item-sub">
-                    <span
-                      className={`ms-list-dot ${
-                        m.status === 'recording' ? 'rec' : m.hasSummary ? 'done' : ''
-                      }`}
-                    />
-                    <span>{formatDate(m.createdAt)}</span>
-                    <span>·</span>
-                    <span className="ms-ts">{formatTime(m.durationSec)}</span>
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
-        </aside>
+        <MeetingSidebar
+          open={sidebarOpen}
+          projectPath={snapshot?.projectPath || ''}
+          groups={groups}
+          meetings={snapshot?.meetings || []}
+          selectedMeetingId={selected?.id || null}
+          stageMode={stageMode}
+          busyAction={busyAction}
+          onSelectMeeting={(id) => void handleSelectMeeting(id)}
+          onNewMeeting={(groupId) => handleNewMeeting(groupId)}
+          onRenameMeeting={handleRenameMeeting}
+          onMoveMeeting={handleMoveMeeting}
+          onTogglePinMeeting={handleTogglePinMeeting}
+          onDeleteMeeting={handleDeleteMeetingById}
+          onCreateGroup={handleCreateGroup}
+          onUpdateGroup={handleUpdateGroup}
+          onDeleteGroup={handleDeleteGroup}
+          onReorderGroups={handleReorderGroups}
+          onBulkUpdate={handleBulkUpdate}
+          formatDate={formatDate}
+          formatTime={formatTime}
+        />
 
         <main className="ms-canvas-wrap">
           <div className="ms-canvas-scroll">
@@ -1443,6 +1572,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                 micPermission={env?.permissions.micPermission || 'unknown'}
                 screenPermission={Boolean(env?.permissions.screenPermission)}
                 templates={snapshot.templates}
+                groups={groups}
                 bookmarks={
                   isRecording
                     ? snapshot.meetings.find((m) => m.id === snapshot.recording.meetingId)?.bookmarks ||
@@ -1456,6 +1586,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                 startMicMuted={startMicMuted}
                 template={recTemplate}
                 language={recLanguage}
+                groupId={recGroupId}
                 onTitleChange={setNewTitle}
                 onRenameRecording={(nextTitle) => {
                   const activeId = snapshot.recording.meetingId || appendTargetInfo?.meetingId;
@@ -1475,6 +1606,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                 }
                 onTemplateChange={setRecTemplate}
                 onLanguageChange={setRecLanguage}
+                onGroupChange={setRecGroupId}
                 onStartRecording={() => void handleStartRecording()}
                 onPauseRecording={() =>
                   void runRecordingControl({ state: 'paused' }, () => bridge.pauseRecording())
@@ -1508,6 +1640,50 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                   )}
                   <span>·</span>
                   <span>{formatSourceLabel(selected.source)}</span>
+
+                  <span className="ms-date-line-spacer" />
+
+                  {groups.length > 0 && (
+                    <label className="ms-detail-group-pill" title="กลุ่มของการประชุมนี้">
+                      <span
+                        className={`ms-grp-dot color-${selectedGroup?.color || 'neutral'} ${
+                          selectedGroup ? '' : 'muted'
+                        }`}
+                      />
+                      <select
+                        aria-label="กลุ่มของการประชุมนี้"
+                        className="ms-inline-select"
+                        disabled={Boolean(busyAction)}
+                        value={selected.groupId || ''}
+                        onChange={(e) =>
+                          void handleMoveMeeting(
+                            selected.id,
+                            e.target.value ? e.target.value : null
+                          )
+                        }
+                      >
+                        <option value="">ยังไม่จัดกลุ่ม</option>
+                        {groups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`ms-detail-pin-btn ${selected.pinned ? 'active' : ''}`}
+                    aria-pressed={Boolean(selected.pinned)}
+                    aria-label={selected.pinned ? 'ถอนหมุดการประชุมนี้' : 'ปักหมุดการประชุมนี้'}
+                    title={selected.pinned ? 'ถอนหมุด' : 'ปักหมุดไว้บนสุด'}
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void handleTogglePinMeeting(selected.id, !selected.pinned)}
+                  >
+                    <PinIcon size={12} filled={Boolean(selected.pinned)} />
+                    <span>{selected.pinned ? 'ปักหมุดแล้ว' : 'ปักหมุด'}</span>
+                  </button>
                 </div>
 
                 <EditableTitle

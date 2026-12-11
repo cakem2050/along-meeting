@@ -26,14 +26,20 @@ import {
 } from './pdf-report.mjs';
 import {
   addBookmark,
+  bulkUpdateMeetings,
+  createGroup,
   deleteBookmark,
+  deleteGroup,
   deleteMeeting,
   deleteMeetingAudio,
   getMeeting,
+  listGroups,
   listMeetings,
   readMeetingAudioBase64,
+  reorderGroups,
   saveSummary,
   saveTranscript,
+  updateGroup,
   updateMeetingMeta,
 } from './meeting-store.mjs';
 import { RecorderManager } from './recorder-manager.mjs';
@@ -230,6 +236,7 @@ export function buildMeetingToolDefinitions() {
           language: { type: 'string' },
           chunkSeconds: { type: 'number' },
           startMicMuted: { type: 'boolean' },
+          groupId: { type: ['string', 'null'] },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -278,6 +285,7 @@ export function buildMeetingToolDefinitions() {
           title: { type: 'string' },
           template: { type: 'string' },
           language: { type: 'string' },
+          groupId: { type: ['string', 'null'] },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -314,7 +322,7 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_update_meta',
-      description: 'App-only tool to update meeting title, template, language, or speaker display names.',
+      description: 'App-only tool to update meeting title, template, language, speakers, group assignment, or pinned state.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -323,10 +331,47 @@ export function buildMeetingToolDefinitions() {
           title: { type: 'string' },
           template: { type: 'string' },
           language: { type: 'string' },
+          groupId: { type: ['string', 'null'] },
+          pinned: { type: 'boolean' },
           speakers: { type: 'object', additionalProperties: { type: 'string' } },
           clearError: { type: 'boolean', description: 'Clear stale meeting.lastError and errored transcription job notice.' },
+          selectedMeetingId: { type: 'string', description: 'Optional currently selected meetingId to preserve in snapshot.' },
         },
         required: ['meetingId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_manage_groups',
+      description: 'App-only tool to create, update, reorder, or delete logical meeting groups in docs/meetings/groups.json.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['create', 'update', 'delete', 'reorder'] },
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+          groupId: { type: 'string' },
+          name: { type: 'string' },
+          color: { type: 'string' },
+          orderedIds: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['action'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_bulk_update',
+      description: 'App-only tool to assign a group or pinned state to multiple meetings at once.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectPath: { type: 'string' },
+          meetingIds: { type: 'array', items: { type: 'string' } },
+          groupId: { type: ['string', 'null'] },
+          pinned: { type: 'boolean' },
+          selectedMeetingId: { type: 'string' },
+        },
+        required: ['meetingIds'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -412,6 +457,7 @@ export function buildMeetingToolDefinitions() {
         properties: {
           projectPath: { type: 'string' },
           meetingId: { type: 'string' },
+          selectedMeetingId: { type: 'string', description: 'Optional currently selected meetingId to preserve if different from deleted meeting.' },
         },
         required: ['meetingId'],
       },
@@ -776,10 +822,18 @@ export class MeetingService {
 
   buildSnapshot({ projectPath, meetingId, refreshEnv = false } = {}) {
     const resolvedProject = this.resolveProjectPath(projectPath);
-    const meetings = listMeetings(resolvedProject);
+    const groups = listGroups(resolvedProject);
+    const validGroupIds = new Set(groups.map((g) => g.id));
+    const meetings = listMeetings(resolvedProject).map((m) =>
+      m.groupId && !validGroupIds.has(m.groupId) ? { ...m, groupId: null } : m
+    );
     const recording = this.recorder.getRecordingStatus();
     const selectedId = meetingId || recording.meetingId || meetings[0]?.id || null;
-    const selectedMeeting = selectedId ? getMeeting(resolvedProject, selectedId, { includeContent: true }) : null;
+    const rawSelectedMeeting = selectedId ? getMeeting(resolvedProject, selectedId, { includeContent: true }) : null;
+    const selectedMeeting =
+      rawSelectedMeeting && rawSelectedMeeting.groupId && !validGroupIds.has(rawSelectedMeeting.groupId)
+        ? { ...rawSelectedMeeting, groupId: null }
+        : rawSelectedMeeting;
     const transcriptionJob = selectedId ? this.transcriber.getJob(selectedId) : null;
     const backgroundAgentJob = selectedId ? this._serializeBgJob(this.bgJobs.get(selectedId)) : null;
     const config = loadMeetingConfig(this.pluginDataDir);
@@ -809,6 +863,7 @@ export class MeetingService {
       recording,
       transcriptionJob,
       backgroundAgentJob,
+      groups,
       meetings,
       selectedMeeting,
       recentProjects,
@@ -1010,6 +1065,7 @@ export class MeetingService {
         language: toolArgs.language || config.defaultLanguage,
         chunkSeconds: toolArgs.chunkSeconds || config.chunkSeconds,
         startMicMuted: Boolean(toolArgs.startMicMuted),
+        groupId: toolArgs.groupId ?? null,
       });
       const snapshot = this.buildSnapshot({ projectPath, meetingId: result.meeting.id });
       return {
@@ -1069,6 +1125,7 @@ export class MeetingService {
         title: toolArgs.title,
         template: toolArgs.template || config.defaultTemplate,
         language: toolArgs.language || config.defaultLanguage,
+        groupId: toolArgs.groupId ?? null,
       });
       const snapshot = this.buildSnapshot({ projectPath, meetingId: imported.id });
       return {
@@ -1117,6 +1174,8 @@ export class MeetingService {
       if (typeof toolArgs.title === 'string' && toolArgs.title.trim()) patch.title = toolArgs.title.trim();
       if (typeof toolArgs.template === 'string') patch.template = toolArgs.template;
       if (typeof toolArgs.language === 'string') patch.language = toolArgs.language;
+      if (Object.prototype.hasOwnProperty.call(toolArgs, 'groupId')) patch.groupId = toolArgs.groupId;
+      if (typeof toolArgs.pinned === 'boolean') patch.pinned = toolArgs.pinned;
       if (toolArgs.speakers && typeof toolArgs.speakers === 'object') patch.speakers = toolArgs.speakers;
       if (toolArgs.clearError === true || toolArgs.lastError === null) {
         patch.lastError = null;
@@ -1129,7 +1188,11 @@ export class MeetingService {
       if (patch.title) {
         this.recorder.updateActiveTitle(toolArgs.meetingId, patch.title);
       }
-      const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
+      const nextSelectedId =
+        typeof toolArgs.selectedMeetingId === 'string' && toolArgs.selectedMeetingId.trim()
+          ? toolArgs.selectedMeetingId.trim()
+          : toolArgs.meetingId;
+      const snapshot = this.buildSnapshot({ projectPath, meetingId: nextSelectedId });
       return {
         content: [{ type: 'text', text: 'Meeting updated' }],
         structuredContent: snapshot,
@@ -1240,7 +1303,13 @@ export class MeetingService {
         this.bgJobs.delete(toolArgs.meetingId);
       }
       deleteMeeting(projectPath, toolArgs.meetingId);
-      const snapshot = this.buildSnapshot({ projectPath });
+      const keepSelectedId =
+        typeof toolArgs.selectedMeetingId === 'string' &&
+        toolArgs.selectedMeetingId.trim() &&
+        toolArgs.selectedMeetingId.trim() !== toolArgs.meetingId
+          ? toolArgs.selectedMeetingId.trim()
+          : undefined;
+      const snapshot = this.buildSnapshot({ projectPath, meetingId: keepSelectedId });
       return {
         content: [{ type: 'text', text: `Deleted meeting ${toolArgs.meetingId}` }],
         structuredContent: snapshot,
@@ -1311,6 +1380,51 @@ export class MeetingService {
       return {
         content: [{ type: 'text', text: `Browsing ${browse.currentPath} (${browse.entries.length} folders)` }],
         structuredContent: browse,
+      };
+    }
+
+    if (toolName === 'app_meeting_manage_groups') {
+      const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const action = toolArgs.action;
+      let summary = 'Groups updated.';
+      if (action === 'create') {
+        const res = createGroup(projectPath, { name: toolArgs.name, color: toolArgs.color });
+        summary = `Created group "${res.group.name}" (${res.group.id}).`;
+      } else if (action === 'update') {
+        const res = updateGroup(projectPath, toolArgs.groupId, {
+          name: toolArgs.name,
+          color: toolArgs.color,
+        });
+        summary = `Updated group "${res.group.name}".`;
+      } else if (action === 'delete') {
+        const res = deleteGroup(projectPath, toolArgs.groupId);
+        summary = `Deleted group ${res.id} (${res.ungroupedCount} meeting(s) moved to ungrouped).`;
+      } else if (action === 'reorder') {
+        reorderGroups(projectPath, toolArgs.orderedIds);
+        summary = 'Reordered meeting groups.';
+      } else {
+        throw new Error(`Unknown group action: ${action}`);
+      }
+      const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: snapshot,
+      };
+    }
+
+    if (toolName === 'app_meeting_bulk_update') {
+      const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const patch = {};
+      if (Object.prototype.hasOwnProperty.call(toolArgs, 'groupId')) patch.groupId = toolArgs.groupId;
+      if (typeof toolArgs.pinned === 'boolean') patch.pinned = toolArgs.pinned;
+      const res = bulkUpdateMeetings(projectPath, toolArgs.meetingIds, patch);
+      const snapshot = this.buildSnapshot({
+        projectPath,
+        meetingId: toolArgs.selectedMeetingId,
+      });
+      return {
+        content: [{ type: 'text', text: `Updated ${res.updatedIds.length} meeting(s).` }],
+        structuredContent: snapshot,
       };
     }
 

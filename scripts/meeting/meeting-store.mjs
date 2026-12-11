@@ -19,6 +19,177 @@ const GITIGNORE_RULES = [
 
 export const ALLOWED_AUDIO_EXTS = new Set(['.m4a', '.mp3', '.wav', '.ogg', '.webm', '.flac', '.aac', '.caf']);
 
+export const VALID_GROUP_COLORS = new Set([
+  'neutral',
+  'slate',
+  'blue',
+  'emerald',
+  'amber',
+  'rose',
+  'violet',
+  'teal',
+]);
+
+function normalizeGroupColor(color) {
+  const clean = typeof color === 'string' ? color.trim().toLowerCase() : '';
+  return VALID_GROUP_COLORS.has(clean) ? clean : 'neutral';
+}
+
+function normalizeGroupId(groupId) {
+  if (groupId === null || groupId === undefined) return null;
+  const clean = String(groupId).trim();
+  return clean ? clean : null;
+}
+
+export function resolveGroupsFilePath(projectPath) {
+  return path.join(resolveMeetingsRoot(projectPath), 'groups.json');
+}
+
+function writeGroupsList(projectPath, groups) {
+  const filePath = resolveGroupsFilePath(projectPath);
+  const normalized = groups.map((g, idx) => ({
+    id: g.id,
+    name: g.name,
+    color: normalizeGroupColor(g.color),
+    order: idx,
+    createdAt: g.createdAt || new Date().toISOString(),
+    updatedAt: g.updatedAt || g.createdAt || new Date().toISOString(),
+  }));
+  writeJsonAtomic(filePath, { groups: normalized });
+  return normalized;
+}
+
+export function listGroups(projectPath) {
+  const filePath = resolveGroupsFilePath(projectPath);
+  const raw = readJsonSafe(filePath, null);
+  const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.groups) ? raw.groups : [];
+  const seen = new Set();
+  const items = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const entry = arr[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const parsedOrder = Number(entry.order);
+    items.push({
+      id,
+      name: name.slice(0, 80),
+      color: normalizeGroupColor(entry.color),
+      order: Number.isFinite(parsedOrder) ? parsedOrder : i,
+      createdAt: typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : new Date(0).toISOString(),
+      updatedAt:
+        typeof entry.updatedAt === 'string' && entry.updatedAt
+          ? entry.updatedAt
+          : typeof entry.createdAt === 'string' && entry.createdAt
+            ? entry.createdAt
+            : new Date(0).toISOString(),
+    });
+  }
+  items.sort((a, b) => a.order - b.order || String(a.createdAt).localeCompare(String(b.createdAt)));
+  return items;
+}
+
+export function createGroup(projectPath, { name, color = 'neutral' } = {}) {
+  const cleanName = String(name || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('ชื่อกลุ่มต้องไม่ว่างเปล่า');
+  const existing = listGroups(projectPath);
+  const nowIso = new Date().toISOString();
+  const group = {
+    id: `grp-${crypto.randomBytes(4).toString('hex')}`,
+    name: cleanName,
+    color: normalizeGroupColor(color),
+    order: existing.length,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const next = writeGroupsList(projectPath, [...existing, group]);
+  const saved = next.find((g) => g.id === group.id) || group;
+  return { group: saved, groups: next };
+}
+
+export function updateGroup(projectPath, groupId, { name, color } = {}) {
+  const targetId = normalizeGroupId(groupId);
+  if (!targetId) throw new Error('groupId is required.');
+  const existing = listGroups(projectPath);
+  const idx = existing.findIndex((g) => g.id === targetId);
+  if (idx === -1) throw new Error(`Group not found: ${targetId}`);
+
+  const current = existing[idx];
+  const nextName =
+    typeof name === 'string' ? name.trim().slice(0, 80) : current.name;
+  if (!nextName) throw new Error('ชื่อกลุ่มต้องไม่ว่างเปล่า');
+
+  const updated = {
+    ...current,
+    name: nextName,
+    color: color !== undefined ? normalizeGroupColor(color) : current.color,
+    updatedAt: new Date().toISOString(),
+  };
+  const copy = [...existing];
+  copy[idx] = updated;
+  const next = writeGroupsList(projectPath, copy);
+  const saved = next.find((g) => g.id === targetId) || updated;
+  return { group: saved, groups: next };
+}
+
+export function reorderGroups(projectPath, orderedIds) {
+  if (!Array.isArray(orderedIds)) throw new Error('orderedIds must be an array.');
+  const existing = listGroups(projectPath);
+  const byId = new Map(existing.map((g) => [g.id, g]));
+  const reordered = [];
+  const placed = new Set();
+
+  for (const rawId of orderedIds) {
+    const id = normalizeGroupId(rawId);
+    if (!id || placed.has(id) || !byId.has(id)) continue;
+    placed.add(id);
+    reordered.push(byId.get(id));
+  }
+  for (const g of existing) {
+    if (!placed.has(g.id)) {
+      reordered.push(g);
+    }
+  }
+  return writeGroupsList(projectPath, reordered);
+}
+
+export function deleteGroup(projectPath, groupId) {
+  const targetId = normalizeGroupId(groupId);
+  if (!targetId) throw new Error('groupId is required.');
+  const existing = listGroups(projectPath);
+  const idx = existing.findIndex((g) => g.id === targetId);
+  if (idx === -1) {
+    return { deleted: false, id: targetId, ungroupedCount: 0, groups: existing };
+  }
+
+  const remaining = existing.filter((g) => g.id !== targetId);
+  const nextGroups = writeGroupsList(projectPath, remaining);
+
+  // Move any meetings in the deleted group back to ungrouped (groupId: null)
+  const meetingsRoot = resolveMeetingsRoot(projectPath);
+  let ungroupedCount = 0;
+  if (fs.existsSync(meetingsRoot)) {
+    const nowIso = new Date().toISOString();
+    for (const entry of fs.readdirSync(meetingsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const metaPath = path.join(meetingsRoot, entry.name, 'meeting.json');
+      const meta = readJsonSafe(metaPath, null);
+      if (meta && normalizeGroupId(meta.groupId) === targetId) {
+        writeJsonAtomic(metaPath, {
+          ...meta,
+          groupId: null,
+          updatedAt: nowIso,
+        });
+        ungroupedCount += 1;
+      }
+    }
+  }
+
+  return { deleted: true, id: targetId, ungroupedCount, groups: nextGroups };
+}
+
 export function resolveMeetingsRoot(projectPath) {
   if (typeof projectPath !== 'string' || !projectPath.trim()) {
     throw new Error('projectPath is required to access docs/meetings/.');
@@ -111,10 +282,17 @@ export function createMeetingSession({
   template = 'general_mom',
   source = 'both',
   language = 'th',
+  groupId = null,
 }) {
   const meetingsRoot = resolveMeetingsRoot(projectPath);
   fs.mkdirSync(meetingsRoot, { recursive: true });
   ensureMeetingsGitignore(projectPath);
+
+  const normalizedGroupId = normalizeGroupId(groupId);
+  const validGroupId =
+    normalizedGroupId && listGroups(projectPath).some((g) => g.id === normalizedGroupId)
+      ? normalizedGroupId
+      : null;
 
   const now = new Date();
   const datePrefix = now.toISOString().slice(0, 10);
@@ -130,6 +308,8 @@ export function createMeetingSession({
     template: VALID_TEMPLATES.has(template) ? template : 'general_mom',
     source: VALID_SOURCES.has(source) ? source : 'both',
     language: typeof language === 'string' && language.trim() ? language.trim() : 'th',
+    groupId: validGroupId,
+    pinned: false,
     status: 'idle',
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
@@ -383,6 +563,8 @@ export function getMeeting(projectPath, meetingId, { includeContent = true } = {
 
   const detail = {
     ...meta,
+    groupId: normalizeGroupId(meta.groupId),
+    pinned: Boolean(meta.pinned),
     meetingDir,
     audioDir: audioInfo.audioDir,
     sessions,
@@ -460,6 +642,23 @@ export function updateMeetingMeta(projectPath, meetingId, patch) {
       ...(current.speakers || {}),
       ...patch.speakers,
     };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'groupId')) {
+    const requestedGroupId = normalizeGroupId(patch.groupId);
+    if (requestedGroupId === null) {
+      next.groupId = null;
+    } else {
+      const exists = listGroups(projectPath).some((g) => g.id === requestedGroupId);
+      if (!exists) {
+        throw new Error(`Group not found: ${requestedGroupId}`);
+      }
+      next.groupId = requestedGroupId;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'pinned')) {
+    next.pinned = Boolean(patch.pinned);
   }
 
   writeJsonAtomic(metaPath, next);
@@ -774,6 +973,50 @@ export function deleteMeetingAudio(projectPath, meetingId) {
     removedFiles,
     meeting: getMeeting(projectPath, meetingId, { includeContent: true }),
   };
+}
+
+export function bulkUpdateMeetings(projectPath, meetingIds, patch = {}) {
+  if (!Array.isArray(meetingIds) || meetingIds.length === 0) {
+    return { updatedIds: [] };
+  }
+  const hasGroupPatch = Object.prototype.hasOwnProperty.call(patch, 'groupId');
+  const hasPinnedPatch = Object.prototype.hasOwnProperty.call(patch, 'pinned');
+  if (!hasGroupPatch && !hasPinnedPatch) {
+    return { updatedIds: [] };
+  }
+
+  let targetGroupId = undefined;
+  if (hasGroupPatch) {
+    targetGroupId = normalizeGroupId(patch.groupId);
+    if (targetGroupId !== null) {
+      const exists = listGroups(projectPath).some((g) => g.id === targetGroupId);
+      if (!exists) {
+        throw new Error(`Group not found: ${targetGroupId}`);
+      }
+    }
+  }
+
+  const updatedIds = [];
+  const seen = new Set();
+  const nowIso = new Date().toISOString();
+  for (const rawId of meetingIds) {
+    if (typeof rawId !== 'string' || !rawId.trim() || seen.has(rawId.trim())) continue;
+    const cleanId = rawId.trim();
+    seen.add(cleanId);
+    const meetingDir = resolveMeetingDir(projectPath, cleanId);
+    const metaPath = path.join(meetingDir, 'meeting.json');
+    const current = readJsonSafe(metaPath, null);
+    if (!current) continue;
+    const next = {
+      ...current,
+      ...(hasGroupPatch ? { groupId: targetGroupId } : {}),
+      ...(hasPinnedPatch ? { pinned: Boolean(patch.pinned) } : {}),
+      updatedAt: nowIso,
+    };
+    writeJsonAtomic(metaPath, next);
+    updatedIds.push(cleanId);
+  }
+  return { updatedIds };
 }
 
 export function deleteMeeting(projectPath, meetingId) {

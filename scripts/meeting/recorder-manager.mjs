@@ -373,6 +373,7 @@ export class RecorderManager {
     language = 'th',
     chunkSeconds = 300,
     startMicMuted = false,
+    groupId = null,
   }) {
     if (this.active && (this.active.state === 'recording' || this.active.state === 'paused')) {
       throw new Error(`Already recording meeting "${this.active.title}" (${this.active.meetingId}). Stop it first.`);
@@ -421,6 +422,7 @@ export class RecorderManager {
         template,
         source,
         language,
+        groupId,
       });
     }
 
@@ -855,6 +857,7 @@ export class RecorderManager {
     title,
     template = 'general_mom',
     language = 'th',
+    groupId = null,
   }) {
     let origName = '';
     let buf = null;
@@ -917,6 +920,7 @@ export class RecorderManager {
         template,
         source: 'import',
         language,
+        groupId,
       });
     }
 

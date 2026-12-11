@@ -17,18 +17,24 @@ import {
 import {
   DEFAULT_INLINE_AUDIO_MAX_BYTES,
   addBookmark,
+  bulkUpdateMeetings,
+  createGroup,
   createMeetingSession,
   deleteBookmark,
+  deleteGroup,
   deleteMeeting,
   deleteMeetingAudio,
   ensureMeetingsGitignore,
   formatTimestamp,
   getMeeting,
   getNextChunkAndSessionInfo,
+  listGroups,
   listMeetings,
   readMeetingAudioBase64,
+  reorderGroups,
   saveSummary,
   saveTranscript,
+  updateGroup,
   updateMeetingMeta,
 } from './meeting-store.mjs';
 import {
@@ -1750,6 +1756,140 @@ test('Windows parity: recorder path, whisper isolation, ffprobe duration, image 
     assert.equal(revealFile.ok, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('logical meeting groups: CRUD, reorder, safe delete ungroups meetings, bulk update, and MCP tools preserve selectedMeetingId', async () => {
+  const projectDir = makeTempDir('meeting-groups-proj-');
+  const dataDir = makeTempDir('meeting-groups-data-');
+  try {
+    // Store-level CRUD
+    assert.deepEqual(listGroups(projectDir), []);
+    const g1 = createGroup(projectDir, { name: 'ลูกค้า GIS', color: 'emerald' });
+    const g2 = createGroup(projectDir, { name: 'Sprint', color: 'blue' });
+    assert.equal(g1.group.color, 'emerald');
+    assert.equal(g2.groups.length, 2);
+    assert.deepEqual(
+      g2.groups.map((g) => g.id),
+      [g1.group.id, g2.group.id]
+    );
+
+    // Update name + invalid color falls back to neutral
+    const updatedG1 = updateGroup(projectDir, g1.group.id, { name: 'ลูกค้าภาครัฐ', color: 'amber' });
+    assert.equal(updatedG1.group.name, 'ลูกค้าภาครัฐ');
+    assert.equal(updatedG1.group.color, 'amber');
+
+    // Reorder groups
+    const reordered = reorderGroups(projectDir, [g2.group.id, g1.group.id]);
+    assert.deepEqual(
+      reordered.map((g) => g.id),
+      [g2.group.id, g1.group.id]
+    );
+    assert.equal(reordered[0].order, 0);
+    assert.equal(reordered[1].order, 1);
+
+    // Create meetings (one directly in g1, one ungrouped)
+    const m1 = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Kickoff ลูกค้า',
+      groupId: g1.group.id,
+    });
+    const m2 = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Daily Standup',
+    });
+    assert.equal(m1.groupId, g1.group.id);
+    assert.equal(m1.pinned, false);
+    assert.equal(m2.groupId, null);
+
+    // Reject unknown groupId
+    assert.throws(
+      () => updateMeetingMeta(projectDir, m2.id, { groupId: 'grp-nonexistent' }),
+      /Group not found/
+    );
+
+    // Bulk update assigns both to g2 and pins them
+    const bulkRes = bulkUpdateMeetings(projectDir, [m1.id, m2.id], {
+      groupId: g2.group.id,
+      pinned: true,
+    });
+    assert.equal(bulkRes.updatedIds.length, 2);
+    assert.equal(getMeeting(projectDir, m1.id).groupId, g2.group.id);
+    assert.equal(getMeeting(projectDir, m2.id).pinned, true);
+
+    // Safe delete group: ungroups meetings without deleting meeting folders
+    const delRes = deleteGroup(projectDir, g2.group.id);
+    assert.equal(delRes.deleted, true);
+    assert.equal(delRes.ungroupedCount, 2);
+    assert.equal(listMeetings(projectDir).length, 2);
+    assert.equal(getMeeting(projectDir, m1.id).groupId, null);
+    assert.equal(getMeeting(projectDir, m2.id).groupId, null);
+    assert.equal(getMeeting(projectDir, m2.id).pinned, true);
+
+    // Service-level MCP tools
+    const svc = new MeetingService(dataDir);
+    const createdViaTool = await svc.handleToolCall('app_meeting_manage_groups', {
+      action: 'create',
+      projectPath: projectDir,
+      meetingId: m1.id,
+      name: 'Tech Review',
+      color: 'violet',
+    });
+    const techGroup = createdViaTool.structuredContent.groups.find((g) => g.name === 'Tech Review');
+    assert.ok(techGroup);
+    assert.equal(techGroup.color, 'violet');
+    assert.equal(createdViaTool.structuredContent.selectedMeeting.id, m1.id);
+
+    // Import audio directly into techGroup
+    const wavB64 = makeTinyWavBuffer(120).toString('base64');
+    const imported = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wavB64,
+      fileName: 'arch-review.wav',
+      title: 'Architecture Review',
+      groupId: techGroup.id,
+    });
+    const m3 = imported.structuredContent.selectedMeeting;
+    assert.equal(m3.groupId, techGroup.id);
+
+    // Update non-selected meeting m2 while preserving selectedMeetingId = m1.id
+    const updatedNonSelected = await svc.handleToolCall('app_meeting_update_meta', {
+      projectPath: projectDir,
+      meetingId: m2.id,
+      groupId: techGroup.id,
+      pinned: false,
+      selectedMeetingId: m1.id,
+    });
+    assert.equal(updatedNonSelected.structuredContent.selectedMeeting.id, m1.id);
+    assert.equal(
+      updatedNonSelected.structuredContent.meetings.find((m) => m.id === m2.id)?.groupId,
+      techGroup.id
+    );
+
+    // Bulk update via MCP tool
+    const bulkViaTool = await svc.handleToolCall('app_meeting_bulk_update', {
+      projectPath: projectDir,
+      meetingIds: [m1.id, m2.id],
+      groupId: g1.group.id,
+      selectedMeetingId: m1.id,
+    });
+    assert.equal(bulkViaTool.structuredContent.selectedMeeting.groupId, g1.group.id);
+    assert.equal(
+      bulkViaTool.structuredContent.meetings.find((m) => m.id === m2.id)?.groupId,
+      g1.group.id
+    );
+
+    // Delete non-selected meeting m3 while preserving selectedMeetingId = m1.id
+    const delNonSelected = await svc.handleToolCall('app_meeting_delete', {
+      projectPath: projectDir,
+      meetingId: m3.id,
+      selectedMeetingId: m1.id,
+    });
+    assert.equal(delNonSelected.structuredContent.selectedMeeting.id, m1.id);
+    assert.equal(delNonSelected.structuredContent.meetings.length, 2);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

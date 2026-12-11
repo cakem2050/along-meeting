@@ -17,6 +17,8 @@ function makeMockBridge(snap: MeetingSnapshot): MeetingBridge {
     addBookmark: vi.fn().mockResolvedValue(snap),
     deleteBookmark: vi.fn().mockResolvedValue(snap),
     updateMeta: vi.fn().mockResolvedValue(snap),
+    manageGroups: vi.fn().mockResolvedValue(snap),
+    bulkUpdateMeetings: vi.fn().mockResolvedValue(snap),
     startTranscription: vi.fn().mockResolvedValue(snap),
     buildPrompt: vi.fn().mockResolvedValue({
       action: 'summarize',
@@ -1456,5 +1458,53 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     const recBridge = makeMockBridge(winRecSnap);
     render(<App initialSnapshot={winRecSnap} injectedBridge={recBridge} />);
     expect(screen.getByText(/Windows System Tray/)).toBeInTheDocument();
+  });
+
+  it('changes meeting group and pin from detail header, and pre-selects group when starting a new meeting from group + button', async () => {
+    const snap = buildDemoSnapshot('default');
+    const bridge = makeMockBridge(snap);
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+
+    // Change group in detail header
+    const groupSelect = screen.getByLabelText('กลุ่มของการประชุมนี้');
+    fireEvent.change(groupSelect, { target: { value: 'grp-client' } });
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting?.id,
+        groupId: 'grp-client',
+      });
+    });
+
+    // Wait for busyAction to settle before clicking pin button
+    const pinBtn = screen.getByRole('button', { name: 'ปักหมุดการประชุมนี้' });
+    await waitFor(() => {
+      expect(pinBtn).not.toBeDisabled();
+    });
+
+    // Toggle pin in detail header
+    fireEvent.click(pinBtn);
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: snap.selectedMeeting?.id,
+        pinned: true,
+      });
+    });
+
+    // Click "+" on group "ลูกค้า GIS" -> opens LiveConsole with group pre-selected
+    fireEvent.click(screen.getByRole('button', { name: 'อัดประชุมใหม่ในกลุ่ม ลูกค้า GIS' }));
+    const liveGroupSelect = screen.getByLabelText('กลุ่มการประชุม') as HTMLSelectElement;
+    expect(liveGroupSelect.value).toBe('grp-client');
+
+    // Start recording passes groupId
+    fireEvent.click(screen.getByRole('button', { name: /อัดเสียงประชุม/ }));
+    await waitFor(() => {
+      expect(bridge.startRecording).toHaveBeenCalledWith(
+        expect.objectContaining({
+          groupId: 'grp-client',
+        })
+      );
+    });
   });
 });

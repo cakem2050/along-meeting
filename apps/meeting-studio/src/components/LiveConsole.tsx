@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Bookmark, RecordingStatus } from '../schema/meeting-schema';
+import type { Bookmark, MeetingGroup, RecordingStatus } from '../schema/meeting-schema';
 import { EditableTitle } from './EditableTitle';
 import {
   FileTextIcon,
@@ -34,6 +34,7 @@ interface LiveConsoleProps {
   micPermission: string;
   screenPermission: boolean;
   templates: TemplateOpt[];
+  groups?: MeetingGroup[];
   bookmarks: Bookmark[];
   busyAction: string | null;
   title: string;
@@ -41,6 +42,7 @@ interface LiveConsoleProps {
   startMicMuted: boolean;
   template: string;
   language: string;
+  groupId?: string | null;
   onTitleChange: (val: string) => void;
   onRenameRecording?: (nextTitle: string) => Promise<void> | void;
   onCancelAppend?: () => void;
@@ -49,6 +51,7 @@ interface LiveConsoleProps {
   onToggleMicMuted: (muted: boolean) => void;
   onTemplateChange: (val: string) => void;
   onLanguageChange: (val: string) => void;
+  onGroupChange?: (val: string | null) => void;
   onStartRecording: () => void;
   onPauseRecording: () => void;
   onResumeRecording: () => void;
@@ -92,6 +95,7 @@ export function LiveConsole({
   micPermission,
   screenPermission,
   templates,
+  groups = [],
   bookmarks,
   busyAction,
   title,
@@ -99,6 +103,7 @@ export function LiveConsole({
   startMicMuted,
   template,
   language,
+  groupId = null,
   onTitleChange,
   onRenameRecording,
   onCancelAppend,
@@ -107,6 +112,7 @@ export function LiveConsole({
   onToggleMicMuted,
   onTemplateChange,
   onLanguageChange,
+  onGroupChange,
   onStartRecording,
   onPauseRecording,
   onResumeRecording,
@@ -250,6 +256,25 @@ export function LiveConsole({
                   <option value="en">English</option>
                 </select>
               </label>
+
+              {groups.length > 0 && onGroupChange && (
+                <label className="ms-prop-pill" title="กลุ่มการประชุม">
+                  <FolderIcon size={13} />
+                  <select
+                    aria-label="กลุ่มการประชุม"
+                    className="ms-inline-select"
+                    value={groupId || ''}
+                    onChange={(e) => onGroupChange(e.target.value ? e.target.value : null)}
+                  >
+                    <option value="">ยังไม่จัดกลุ่ม</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </>
           )}
         </div>

@@ -53,12 +53,27 @@ export const TranscriptSegmentSchema = z.object({
   chunkIndex: z.number().optional(),
 });
 
+export const GroupColorSchema = z
+  .enum(['neutral', 'slate', 'blue', 'emerald', 'amber', 'rose', 'violet', 'teal'])
+  .catch('neutral');
+
+export const MeetingGroupSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: GroupColorSchema.default('neutral'),
+  order: z.number().default(0),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+
 export const MeetingItemSchema = z.object({
   id: z.string(),
   title: z.string(),
   template: z.string(),
   source: z.string(),
   language: z.string().default('th'),
+  groupId: z.string().nullable().optional().default(null),
+  pinned: z.boolean().optional().default(false),
   status: z.string(),
   createdAt: z.string(),
   updatedAt: z.string().optional(),
@@ -234,6 +249,7 @@ export const MeetingSnapshotSchema = z.object({
   recording: RecordingStatusSchema,
   transcriptionJob: TranscriptionJobSchema.nullable().optional(),
   backgroundAgentJob: BackgroundAgentJobSchema.nullable().optional(),
+  groups: z.array(MeetingGroupSchema).default([]),
   meetings: z.array(MeetingItemSchema),
   selectedMeeting: MeetingItemSchema.nullable(),
   recentProjects: z.array(RecentProjectSchema).default([]),
@@ -329,6 +345,8 @@ export type MeetingSession = z.infer<typeof MeetingSessionSchema>;
 export type AudioChunk = z.infer<typeof AudioChunkSchema>;
 export type Bookmark = z.infer<typeof BookmarkSchema>;
 export type ActionItem = z.infer<typeof ActionItemSchema>;
+export type GroupColor = z.infer<typeof GroupColorSchema>;
+export type MeetingGroup = z.infer<typeof MeetingGroupSchema>;
 export type MeetingItem = z.infer<typeof MeetingItemSchema>;
 export type RecordingStatus = z.infer<typeof RecordingStatusSchema>;
 export type TranscriptionJob = z.infer<typeof TranscriptionJobSchema>;

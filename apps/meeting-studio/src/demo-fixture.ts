@@ -1,9 +1,31 @@
 import type { MeetingBridge } from './bridge/meeting-bridge';
-import type { MeetingItem, MeetingSnapshot } from './schema/meeting-schema';
+import type { GroupColor, MeetingGroup, MeetingItem, MeetingSnapshot } from './schema/meeting-schema';
 
 export function buildDemoSnapshot(
   mode: 'default' | 'recording' | 'empty' | 'analyzing' = 'default'
 ): MeetingSnapshot {
+  const sampleGroups: MeetingGroup[] =
+    mode === 'empty'
+      ? []
+      : [
+          {
+            id: 'grp-sprint',
+            name: 'Sprint & Planning',
+            color: 'blue',
+            order: 0,
+            createdAt: '2026-12-01T08:00:00.000Z',
+            updatedAt: '2026-12-01T08:00:00.000Z',
+          },
+          {
+            id: 'grp-client',
+            name: 'ลูกค้า GIS',
+            color: 'emerald',
+            order: 1,
+            createdAt: '2026-12-01T08:05:00.000Z',
+            updatedAt: '2026-12-01T08:05:00.000Z',
+          },
+        ];
+
   const sampleMeetings: MeetingItem[] =
     mode === 'empty'
       ? []
@@ -14,6 +36,8 @@ export function buildDemoSnapshot(
             template: 'standup_sprint',
             source: 'both',
             language: 'th',
+            groupId: 'grp-sprint',
+            pinned: false,
             status: 'summarized',
             createdAt: '2026-12-03T09:00:00.000Z',
             durationSec: 425,
@@ -100,6 +124,8 @@ export function buildDemoSnapshot(
             template: 'client_discovery',
             source: 'both',
             language: 'th',
+            groupId: 'grp-client',
+            pinned: false,
             status: 'transcribed',
             createdAt: '2026-12-02T14:30:00.000Z',
             durationSec: 1122,
@@ -130,6 +156,8 @@ export function buildDemoSnapshot(
             template: 'tech_review',
             source: 'mic',
             language: 'th',
+            groupId: null,
+            pinned: false,
             status: 'recorded',
             createdAt: '2026-12-01T16:00:00.000Z',
             durationSec: 1935,
@@ -279,6 +307,7 @@ export function buildDemoSnapshot(
           },
         }
       : {}),
+    groups: sampleGroups,
     meetings: sampleMeetings,
     selectedMeeting:
       mode === 'analyzing' ? sampleMeetings[1] || sampleMeetings[0] || null : sampleMeetings[0] || null,
@@ -443,13 +472,15 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
       };
       return state;
     },
-    updateMeta: async ({ meetingId, title, template, language, speakers }) => {
+    updateMeta: async ({ meetingId, title, template, language, groupId, pinned, speakers }) => {
       const cleanTitle = typeof title === 'string' && title.trim() ? title.trim() : undefined;
       const patchMeeting = (m: MeetingItem): MeetingItem => ({
         ...m,
         ...(cleanTitle ? { title: cleanTitle } : {}),
         ...(template ? { template } : {}),
         ...(language ? { language } : {}),
+        ...(groupId !== undefined ? { groupId } : {}),
+        ...(typeof pinned === 'boolean' ? { pinned } : {}),
         ...(speakers ? { speakers: { ...m.speakers, ...speakers } } : {}),
       });
       state = {
@@ -463,6 +494,82 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
           cleanTitle && state.recording.meetingId === meetingId
             ? { ...state.recording, title: cleanTitle }
             : state.recording,
+      };
+      return state;
+    },
+    manageGroups: async ({ action, groupId, name, color, orderedIds }) => {
+      const nowIso = new Date().toISOString();
+      const safeColor = (color || 'neutral') as GroupColor;
+      if (action === 'create' && name?.trim()) {
+        const created: MeetingGroup = {
+          id: `grp-${Date.now().toString(36)}`,
+          name: name.trim(),
+          color: safeColor,
+          order: state.groups.length,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        state = { ...state, groups: [...state.groups, created] };
+      } else if (action === 'update' && groupId) {
+        state = {
+          ...state,
+          groups: state.groups.map((g) =>
+            g.id === groupId
+              ? {
+                  ...g,
+                  ...(name?.trim() ? { name: name.trim() } : {}),
+                  ...(color ? { color: safeColor } : {}),
+                  updatedAt: nowIso,
+                }
+              : g
+          ),
+        };
+      } else if (action === 'delete' && groupId) {
+        state = {
+          ...state,
+          groups: state.groups
+            .filter((g) => g.id !== groupId)
+            .map((g, idx) => ({ ...g, order: idx })),
+          meetings: state.meetings.map((m) =>
+            m.groupId === groupId ? { ...m, groupId: null } : m
+          ),
+          selectedMeeting:
+            state.selectedMeeting?.groupId === groupId
+              ? { ...state.selectedMeeting, groupId: null }
+              : state.selectedMeeting,
+        };
+      } else if (action === 'reorder' && Array.isArray(orderedIds)) {
+        const byId = new Map(state.groups.map((g) => [g.id, g]));
+        const next: MeetingGroup[] = [];
+        for (const id of orderedIds) {
+          const found = byId.get(id);
+          if (found) {
+            next.push(found);
+            byId.delete(id);
+          }
+        }
+        for (const rem of byId.values()) next.push(rem);
+        state = {
+          ...state,
+          groups: next.map((g, idx) => ({ ...g, order: idx })),
+        };
+      }
+      return state;
+    },
+    bulkUpdateMeetings: async ({ meetingIds, groupId, pinned }) => {
+      const idSet = new Set(meetingIds);
+      const patchMeeting = (m: MeetingItem): MeetingItem =>
+        idSet.has(m.id)
+          ? {
+              ...m,
+              ...(groupId !== undefined ? { groupId } : {}),
+              ...(typeof pinned === 'boolean' ? { pinned } : {}),
+            }
+          : m;
+      state = {
+        ...state,
+        meetings: state.meetings.map(patchMeeting),
+        selectedMeeting: state.selectedMeeting ? patchMeeting(state.selectedMeeting) : null,
       };
       return state;
     },
@@ -494,7 +601,17 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
       dataUrl: 'data:audio/mp4;base64,',
     }),
     deleteAudio: async () => state,
-    deleteMeeting: async () => state,
+    deleteMeeting: async ({ meetingId, selectedMeetingId }) => {
+      const nextMeetings = state.meetings.filter((m) => m.id !== meetingId);
+      const nextSelected =
+        selectedMeetingId && selectedMeetingId !== meetingId
+          ? nextMeetings.find((m) => m.id === selectedMeetingId) || nextMeetings[0] || null
+          : state.selectedMeeting?.id === meetingId
+            ? nextMeetings[0] || null
+            : state.selectedMeeting;
+      state = { ...state, meetings: nextMeetings, selectedMeeting: nextSelected };
+      return state;
+    },
     updateConfig: async () => state,
     permissions: async () => state,
     pickFolder: async () => ({ status: 'cancelled', path: null, message: null }),
