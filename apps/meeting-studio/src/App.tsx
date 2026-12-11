@@ -1442,7 +1442,13 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     setErrorMsg(null);
     try {
       await bridge.revealFolder({ projectPath: targetPath || snapshot?.projectPath });
-      showToast('เปิดโฟลเดอร์ใน Finder แล้ว');
+      showToast(
+        env?.platform === 'win32'
+          ? 'เปิดโฟลเดอร์ใน Explorer แล้ว'
+          : env?.platform === 'darwin'
+            ? 'เปิดโฟลเดอร์ใน Finder แล้ว'
+            : 'เปิดโฟลเดอร์แล้ว'
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -1502,6 +1508,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
           <ProjectSwitcher
             projectPath={snapshot?.projectPath || ''}
             recentProjects={snapshot?.recentProjects || []}
+            platform={env?.platform || 'darwin'}
             isRecording={Boolean(isRecording)}
             busy={Boolean(busyAction)}
             onSelectProject={handleSelectProject}
@@ -1824,6 +1831,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                     onCopyText={handleCopyText}
                     onExportPdf={(m, includeTx) => void handleExportPdf(m, includeTx)}
                     onOpenPdf={(m, mode) => void handleOpenPdf(m, mode)}
+                    platform={env?.platform || 'darwin'}
                     formatDateTime={formatDateTime}
                     formatTime={formatTime}
                   />

@@ -14,6 +14,7 @@ import {
 interface ProjectSwitcherProps {
   projectPath: string;
   recentProjects: RecentProject[];
+  platform?: string;
   isRecording: boolean;
   busy: boolean;
   onSelectProject: (projectPath: string) => Promise<boolean>;
@@ -39,6 +40,7 @@ function abbreviatePath(fullPath: string): string {
 export function ProjectSwitcher({
   projectPath,
   recentProjects,
+  platform = 'darwin',
   isRecording,
   busy,
   onSelectProject,
@@ -99,7 +101,13 @@ export function ProjectSwitcher({
       setOpen(false);
       setBrowseMode(false);
     } else if (res.status === 'unsupported') {
-      setPickerNotice(res.message || 'ไม่สามารถเปิดหน้าต่าง Finder ได้ — สลับไปยังตัวเลือกโฟลเดอร์ในแอป');
+      const pickerFallback =
+        platform === 'win32'
+          ? 'ไม่สามารถเปิดหน้าต่าง Explorer ได้ — สลับไปยังตัวเลือกโฟลเดอร์ในแอป'
+          : platform === 'darwin'
+            ? 'ไม่สามารถเปิดหน้าต่าง Finder ได้ — สลับไปยังตัวเลือกโฟลเดอร์ในแอป'
+            : 'ไม่สามารถเปิดหน้าต่างเลือกโฟลเดอร์ได้ — สลับไปยังตัวเลือกโฟลเดอร์ในแอป';
+      setPickerNotice(res.message || pickerFallback);
       await loadBrowse(projectPath);
     } else if (res.status === 'error' && res.message) {
       setPickerNotice(res.message);
@@ -162,13 +170,19 @@ export function ProjectSwitcher({
               type="button"
               className="ms-btn sm"
               disabled={busy}
-              title="เปิดโฟลเดอร์ประชุมใน Finder"
+              title={
+                platform === 'win32'
+                  ? 'เปิดโฟลเดอร์ประชุมใน Explorer'
+                  : platform === 'darwin'
+                    ? 'เปิดโฟลเดอร์ประชุมใน Finder'
+                    : 'เปิดโฟลเดอร์ประชุม'
+              }
               onClick={() => {
                 void onRevealFolder(projectPath);
               }}
             >
               <ArrowUpRightIcon size={13} />
-              Finder
+              {platform === 'win32' ? 'Explorer' : platform === 'darwin' ? 'Finder' : 'โฟลเดอร์'}
             </button>
             <button
               type="button"

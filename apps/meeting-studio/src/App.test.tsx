@@ -1507,4 +1507,60 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       );
     });
   });
+
+  it('uses Windows Explorer labels and toast when running on win32', async () => {
+    const baseSnap = buildDemoSnapshot();
+    const winSnap: MeetingSnapshot = {
+      ...baseSnap,
+      environment: {
+        ...baseSnap.environment,
+        platform: 'win32',
+      },
+      selectedMeeting: baseSnap.selectedMeeting
+        ? {
+            ...baseSnap.selectedMeeting,
+            hasPdfReport: true,
+            pdfReportPath: 'C:\\Users\\Demo\\docs\\meetings\\m1\\report.pdf',
+          }
+        : null,
+    };
+    const openPdf = vi.fn().mockResolvedValue({
+      ok: true,
+      openedPath: 'C:\\Users\\Demo\\docs\\meetings\\m1\\report.pdf',
+      message: null,
+    });
+    const revealFolder = vi.fn().mockResolvedValue({
+      ok: true,
+      openedPath: 'C:\\Users\\Demo\\docs\\meetings',
+      message: null,
+    });
+    const bridge = makeMockBridge(winSnap);
+    bridge.openPdf = openPdf;
+    bridge.revealFolder = revealFolder;
+
+    render(<App initialSnapshot={winSnap} injectedBridge={bridge} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /แสดงใน Explorer/ })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: /แสดงใน Finder/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /แสดงใน Explorer/ }));
+    await waitFor(() => {
+      expect(openPdf).toHaveBeenCalledWith({
+        projectPath: winSnap.projectPath,
+        meetingId: winSnap.selectedMeeting!.id,
+        mode: 'reveal',
+      });
+    });
+
+    // Open ProjectSwitcher popover -> should show "Explorer" button and Windows toast
+    fireEvent.click(screen.getByRole('button', { name: /เปลี่ยนโปรเจกต์/ }));
+    const explorerBtn = await screen.findByRole('button', { name: 'Explorer' });
+    fireEvent.click(explorerBtn);
+    await waitFor(() => {
+      expect(revealFolder).toHaveBeenCalledWith({ projectPath: winSnap.projectPath });
+      expect(screen.getByText('เปิดโฟลเดอร์ใน Explorer แล้ว')).toBeInTheDocument();
+    });
+  });
 });

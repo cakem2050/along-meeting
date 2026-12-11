@@ -69,6 +69,7 @@ export interface SummaryViewProps {
   onCopyText: (text: string, toastMessage: string) => void;
   onExportPdf?: (meeting: MeetingItem, includeTranscript: boolean) => void;
   onOpenPdf?: (meeting: MeetingItem, mode: 'open' | 'reveal') => void;
+  platform?: string;
   formatDateTime: (iso?: string) => string;
   formatTime: (sec: number) => string;
 }
@@ -148,6 +149,7 @@ export function SummaryView({
   onCopyText,
   onExportPdf,
   onOpenPdf,
+  platform = 'darwin',
   formatDateTime,
   formatTime,
 }: SummaryViewProps) {
@@ -573,7 +575,11 @@ export function SummaryView({
                   onClick={() => onOpenPdf(meeting, 'reveal')}
                 >
                   <FolderOpenIcon size={12} />
-                  แสดงใน Finder
+                  {platform === 'win32'
+                    ? 'แสดงใน Explorer'
+                    : platform === 'darwin'
+                      ? 'แสดงใน Finder'
+                      : 'แสดงในโฟลเดอร์'}
                 </button>
               </>
             )}

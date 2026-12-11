@@ -44,6 +44,7 @@ import {
 import { MeetingService } from './meeting-service.mjs';
 import { formatNativeRecorderError, probeAudioDurationSec } from './recorder-manager.mjs';
 import {
+  openFileInOs,
   pickImageFileNative,
   revealFileInOs,
   revealFolderInOs,
@@ -1736,25 +1737,67 @@ test('Windows parity: recorder path, whisper isolation, ffprobe duration, image 
     assert.equal(picked.status, 'picked');
     assert.equal(picked.path, path.resolve(fakeLogo));
 
-    // 5. revealFolderInOs / revealFileInOs treat explorer.exe exitCode 1 with empty stderr as success
-    const revealDir = await revealFolderInOs(tmpDir, {
+    // 5. revealFolderInOs / revealFileInOs / openFileInOs on win32 launch via PowerShell Start-Process + UTF-16LE -EncodedCommand
+    const spacedDir = path.join(tmpDir, "Client O'Brien & Co");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const spacedPdf = path.join(spacedDir, 'report.pdf');
+    fs.writeFileSync(spacedPdf, '%PDF-1.4');
+
+    const decodePsEncoded = (args) => {
+      const idx = args.indexOf('-EncodedCommand');
+      assert.ok(idx >= 0, `expected -EncodedCommand in args: ${JSON.stringify(args)}`);
+      return Buffer.from(args[idx + 1], 'base64').toString('utf16le');
+    };
+
+    const revealDir = await revealFolderInOs(spacedDir, {
       platform: 'win32',
-      execFileFn: async (cmd) => {
-        assert.equal(cmd, 'explorer.exe');
-        return { ok: false, stdout: '', stderr: '', exitCode: 1, errCode: null, killed: false };
+      execFileFn: async (cmd, args, opts) => {
+        assert.equal(cmd, 'powershell.exe');
+        assert.equal(opts.windowsHide, true);
+        const script = decodePsEncoded(args);
+        assert.match(script, /Start-Process -FilePath 'explorer\.exe' -WindowStyle Normal/);
+        assert.ok(
+          script.includes(`'"${path.resolve(spacedDir).replace(/'/g, "''")}"'`),
+          `expected quoted folder path in Start-Process args, got: ${script}`
+        );
+        assert.match(script, /-ErrorAction Stop/);
+        return { ok: true, stdout: '', stderr: '', exitCode: 0, errCode: null, killed: false };
       },
     });
     assert.equal(revealDir.ok, true);
 
-    const revealFile = await revealFileInOs(fakeLogo, {
+    const revealFile = await revealFileInOs(spacedPdf, {
       platform: 'win32',
-      execFileFn: async (cmd, args) => {
-        assert.equal(cmd, 'explorer.exe');
-        assert.ok(args[0].startsWith('/select,'));
-        return { ok: false, stdout: '', stderr: '', exitCode: 1, errCode: null, killed: false };
+      execFileFn: async (cmd, args, opts) => {
+        assert.equal(cmd, 'powershell.exe');
+        assert.equal(opts.windowsHide, true);
+        const script = decodePsEncoded(args);
+        assert.match(script, /Start-Process -FilePath 'explorer\.exe' -WindowStyle Normal/);
+        assert.ok(
+          script.includes(`'/select,"${path.resolve(spacedPdf).replace(/'/g, "''")}"'`),
+          `expected /select,"<path>" in Start-Process args, got: ${script}`
+        );
+        assert.match(script, /-ErrorAction Stop/);
+        return { ok: true, stdout: '', stderr: '', exitCode: 0, errCode: null, killed: false };
       },
     });
     assert.equal(revealFile.ok, true);
+
+    const openPdfWin = await openFileInOs(spacedPdf, {
+      platform: 'win32',
+      execFileFn: async (cmd, args, opts) => {
+        assert.equal(cmd, 'powershell.exe');
+        assert.equal(opts.windowsHide, true);
+        const script = decodePsEncoded(args);
+        assert.ok(
+          script.includes(`Start-Process -FilePath '${path.resolve(spacedPdf).replace(/'/g, "''")}' -WindowStyle Normal`),
+          `expected Start-Process -FilePath for PDF open, got: ${script}`
+        );
+        assert.match(script, /-ErrorAction Stop/);
+        return { ok: true, stdout: '', stderr: '', exitCode: 0, errCode: null, killed: false };
+      },
+    });
+    assert.equal(openPdfWin.ok, true);
 
     // 6. launchAgySetupTerminal on win32 uses PowerShell Start-Process + UTF-16LE -EncodedCommand (never cmd.exe /c start with raw quotes/&/|)
     const calls = [];

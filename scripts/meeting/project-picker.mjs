@@ -342,6 +342,23 @@ export async function pickProjectFolderNative(options = {}, deps = {}) {
   };
 }
 
+function psQuoteSingle(val) {
+  return `'${String(val || '').replace(/'/g, "''")}'`;
+}
+
+function runWindowsPowerShellStartProcess(execFn, psScript, timeout = 10_000) {
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  return execFn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    {
+      timeout,
+      encoding: 'utf-8',
+      windowsHide: true,
+    }
+  );
+}
+
 export async function revealFolderInOs(projectPath, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const execFn = deps.execFileFn ?? runExecFile;
@@ -359,14 +376,9 @@ export async function revealFolderInOs(projectPath, deps = {}) {
       : { ok: false, openedPath: targetDir, message: res.stderr.trim() || 'ไม่สามารถเปิด Finder ได้' };
   }
   if (platform === 'win32') {
-    // Note: explorer.exe on Windows frequently returns exit code 1 even when opening succeeded.
-    const res = await execFn('explorer.exe', [targetDir], {
-      timeout: 10_000,
-      encoding: 'utf-8',
-      windowsHide: true,
-    });
-    const opened = res.ok || (res.errCode !== 'ENOENT' && res.exitCode === 1 && !res.stderr.trim());
-    return opened
+    const psScript = `Start-Process -FilePath 'explorer.exe' -WindowStyle Normal -ArgumentList ${psQuoteSingle(`"${targetDir}"`)} -ErrorAction Stop`;
+    const res = await runWindowsPowerShellStartProcess(execFn, psScript);
+    return res.ok
       ? { ok: true, openedPath: targetDir, message: null }
       : { ok: false, openedPath: targetDir, message: res.stderr.trim() || 'ไม่สามารถเปิด Explorer ได้' };
   }
@@ -390,11 +402,8 @@ export async function openFileInOs(filePath, deps = {}) {
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิดไฟล์ได้' };
   }
   if (platform === 'win32') {
-    const res = await execFn('cmd.exe', ['/c', 'start', '', normalized], {
-      timeout: 10_000,
-      encoding: 'utf-8',
-      windowsHide: true,
-    });
+    const psScript = `Start-Process -FilePath ${psQuoteSingle(normalized)} -WindowStyle Normal -ErrorAction Stop`;
+    const res = await runWindowsPowerShellStartProcess(execFn, psScript);
     return res.ok
       ? { ok: true, openedPath: normalized, message: null }
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิดไฟล์ได้' };
@@ -419,14 +428,9 @@ export async function revealFileInOs(filePath, deps = {}) {
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิด Finder ได้' };
   }
   if (platform === 'win32') {
-    // explorer.exe /select,<path> also commonly exits with code 1 on success
-    const res = await execFn('explorer.exe', [`/select,${normalized}`], {
-      timeout: 10_000,
-      encoding: 'utf-8',
-      windowsHide: true,
-    });
-    const opened = res.ok || (res.errCode !== 'ENOENT' && res.exitCode === 1 && !res.stderr.trim());
-    return opened
+    const psScript = `Start-Process -FilePath 'explorer.exe' -WindowStyle Normal -ArgumentList ${psQuoteSingle(`/select,"${normalized}"`)} -ErrorAction Stop`;
+    const res = await runWindowsPowerShellStartProcess(execFn, psScript);
+    return res.ok
       ? { ok: true, openedPath: normalized, message: null }
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิด Explorer ได้' };
   }
