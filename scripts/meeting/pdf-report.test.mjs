@@ -378,3 +378,231 @@ test('MeetingService meeting_save_summary auto-generates real browserless Thai P
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('segmentThaiText keeps hyphenated, slashed, and colon tokens intact without awkward breaks', () => {
+  const sample = 'ขึ้น Pop-up ขั้นตอน 1-2-3 ทำ Single Sign-On เวลา 22:00 น. และ Search/Sort';
+  const segmented = segmentThaiText(sample);
+  assert.ok(!segmented.includes('\u200B-'), `should not insert ZWSP before hyphen: ${JSON.stringify(segmented)}`);
+  assert.ok(!segmented.includes('\u200B/'), `should not insert ZWSP before slash: ${JSON.stringify(segmented)}`);
+  assert.ok(!segmented.includes(':\u200B'), `should not insert ZWSP after colon: ${JSON.stringify(segmented)}`);
+  assert.ok(segmented.includes('Pop-up'));
+  assert.ok(segmented.includes('1-2-3'));
+  assert.ok(segmented.includes('Sign-On'));
+  assert.ok(segmented.includes('22:00'));
+  assert.ok(segmented.includes('Search/Sort'));
+  assert.equal(segmented.replace(/\u200B/g, ''), sample);
+});
+
+test('parseInlineMarkdownRuns parses nested inline code inside bold and uses NBSP inside pills', () => {
+  const runs = parseInlineMarkdownRuns(
+    '**กำหนดส่ง (Due Date) ที่ยังเป็น `TBD`:** อ้างอิง [41:55], [54:30]'
+  );
+  const flatText = runs.map((r) => (typeof r === 'string' ? r : r.text)).join('').replace(/\u200B/g, '');
+  assert.ok(!flatText.includes('`TBD`'), `literal backticks should not remain: ${flatText}`);
+  const tbdRun = runs.find((r) => typeof r === 'object' && r.text?.includes('TBD'));
+  assert.equal(tbdRun?.font, 'IBMPlexMono');
+  assert.equal(tbdRun?.bold, true);
+  assert.ok(tbdRun?.text?.startsWith('\u00A0') && tbdRun?.text?.endsWith('\u00A0'));
+
+  const tsRun = runs.find((r) => typeof r === 'object' && r.text?.includes('41:55'));
+  assert.equal(tsRun?.font, 'IBMPlexMono');
+  assert.ok(tsRun?.text?.startsWith('\u00A0') && tsRun?.text?.endsWith('\u00A0'));
+});
+
+test('markdownToPdfNodes allocates wider columns to long text cells in GFM tables', () => {
+  const md = [
+    '| # | รายละเอียดงานที่ต้องดำเนินการ | ผู้รับผิดชอบ | สถานะ |',
+    '| :--- | :--- | :--- | :--- |',
+    '| 1 | ปรับปรุงระบบเชื่อมต่อ ThaID และทางรัฐบนหน้า Login พร้อมทำหน้า Consent ให้ผู้ใช้ผูกบัญชีครั้งแรกได้ทันที | พี่แป้ง | High |',
+    '| 2 | ทดสอบ Export CSV และตรวจสอบฟอนต์ TH Sarabun บน OnlyOffice | พี่โอ๋ | Low |',
+  ].join('\n');
+
+  const nodes = markdownToPdfNodes(md);
+  const tableNode = nodes.find((n) => n?.table?.headerRows === 1);
+  assert.ok(tableNode);
+  const widths = tableNode.table.widths;
+  assert.equal(widths.length, 4);
+  // Long description column should be flex '*' while short columns use fixed numeric widths
+  assert.equal(widths[1], '*');
+  assert.ok(typeof widths[0] === 'number' && widths[0] <= 32);
+  assert.ok(typeof widths[3] === 'number' && widths[3] <= 70);
+});
+
+test('buildReportDocDefinition upgrades Key Decisions and Action Items in-place without duplication, enriches timestamps and participants', () => {
+  const meeting = {
+    id: '2026-12-11-dga-weekly',
+    title: 'Meeting-DGA-Weekly-11-12-2026',
+    template: 'general_mom',
+    createdAt: '2026-12-11T08:02:00.000Z',
+    summaryUpdatedAt: '2026-12-11T09:30:00.000Z',
+    durationSec: 4353,
+    speakers: { Participant: 'Participant(s)' },
+    summaryMarkdown: [
+      '# สรุปการประชุม: Meeting-DGA-Weekly-11-12-2026',
+      '- **วันที่:** 2026-12-11 | **ระยะเวลา:** 72:33 | **ผู้เข้าร่วม:** Participant(s) — พี่โอ๋, ป๊อป (ศรุต), ไวท์, อ๋อง',
+      '',
+      '## 1. Executive Summary',
+      '- ภาพรวมการใช้งาน WorkD เติบโตต่อเนื่อง',
+      '',
+      '## 2. Key Decisions (มติที่ประชุม)',
+      '- **[27:30]** ปรับ Flow การผูกบัญชี ThaID / ทางรัฐ ครั้งแรกจากหน้า Login',
+      '- **[36:30]** กำหนดขึ้น Production ฟีเจอร์ Sticker วันที่ 18',
+      '',
+      '## 3. Action Items',
+      '| งาน (Task) | ผู้รับผิดชอบ (Owner) | กำหนดส่ง (Due) | ความสำคัญ | อ้างอิงเวลา |',
+      '| :--- | :--- | :--- | :--- | :--- |',
+      '| ตรวจสอบสถานะเคสหน่วยงานย่อยของกระทรวงศึกษาธิการ | ป๊อป (ศรุต), อ๋อง | TBD | Medium | [01:08], [04:15] |',
+      '| จัดทำ Mockup ขั้นตอน 1-2-3 ของ Flow การผูกบัญชี | เค้ก | TBD | High | [30:40] |',
+      '',
+      '## 4. Bookmarks & Key Highlights',
+      '- **[00:00–09:50]** รายงานสถิติการใช้งาน WorkD',
+      '',
+      '## 5. Open Questions / Risks',
+      '- **กำหนดส่งที่ยังเป็น `TBD`:** ควรกำหนดวันส่งมอบให้ชัดเจน',
+    ].join('\n'),
+    decisions: [
+      '[27:30] ปรับ Flow การผูกบัญชี ThaID / ทางรัฐ ครั้งแรกจากหน้า Login',
+      '[36:30] กำหนดขึ้น Production ฟีเจอร์ Sticker วันที่ 18',
+    ],
+    actionItems: [
+      {
+        title: 'ตรวจสอบสถานะเคสหน่วยงานย่อยของกระทรวงศึกษาธิการ',
+        owner: 'ป๊อป (ศรุต), อ๋อง',
+        dueDate: 'TBD',
+        priority: 'Medium',
+      },
+      {
+        title: 'จัดทำ Mockup ขั้นตอน 1-2-3 ของ Flow การผูกบัญชี',
+        owner: 'เค้ก',
+        dueDate: 'TBD',
+        priority: 'High',
+      },
+    ],
+    bookmarks: [],
+    transcriptSegments: [{ startSec: 10, endSec: 20, speakerKey: 'Participant', text: 'สวัสดีครับ' }],
+  };
+
+  const doc = buildReportDocDefinition({ meeting });
+  const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
+
+  // Header card should be enriched with real participant names from the leading meta bullet
+  const headerText = collectText(doc.content[0]).join(' ').replace(/\u200B/g, '');
+  assert.ok(headerText.includes('พี่โอ๋, ป๊อป (ศรุต), ไวท์, อ๋อง'), `Header should include real participants: ${headerText}`);
+
+  // Leading meta bullet should not be repeated inside MEETING SUMMARY
+  assert.ok(!flatText.includes('ระยะเวลา: 72:33'), 'Duplicate leading metadata bullet should be stripped');
+
+  // Key Decisions & Action Items must appear only ONCE (no duplicate bottom sections)
+  const decisionMatches = flatText.match(/ปรับ Flow การผูกบัญชี ThaID \/ ทางรัฐ ครั้งแรกจากหน้า Login/g) || [];
+  assert.equal(decisionMatches.length, 1, `Decision should appear once, got ${decisionMatches.length}`);
+
+  const taskMatches = flatText.match(/ตรวจสอบสถานะเคสหน่วยงานย่อยของกระทรวงศึกษาธิการ/g) || [];
+  assert.equal(taskMatches.length, 1, `Action item should appear once, got ${taskMatches.length}`);
+
+  assert.ok(!flatText.includes('KEY DECISIONS'), 'Should not append fallback KEY DECISIONS eyebrow section');
+  assert.ok(!flatText.includes('ACTION ITEMS'), 'Should not append fallback ACTION ITEMS eyebrow section');
+
+  // Harmonized headings with count & original section order preserved
+  const idxExec = flatText.indexOf('1. Executive Summary');
+  const idxDec = flatText.indexOf('2. Key Decisions');
+  const idxAct = flatText.indexOf('3. Action Items');
+  const idxBm = flatText.indexOf('4. Bookmarks & Key Highlights');
+  const idxRisk = flatText.indexOf('5. Open Questions / Risks');
+  assert.ok(idxExec >= 0 && idxExec < idxDec && idxDec < idxAct && idxAct < idxBm && idxBm < idxRisk);
+
+  // Action Items styled table should preserve timestamps extracted from Markdown AND priority badges
+  assert.ok(flatText.includes('อ้างอิงเวลา'), 'Styled Action Items table should keep timestamp column');
+  assert.ok(flatText.includes('01:08') && flatText.includes('04:15'));
+  assert.ok(flatText.includes('30:40'));
+  assert.ok(flatText.includes('MEDIUM') && flatText.includes('HIGH'));
+});
+
+test('buildReportDocDefinition preserves non-duplicate Risks content inside mixed Action Items & Risks sections', () => {
+  const meeting = {
+    id: '2026-12-11-tech-review',
+    title: 'API Gateway Review',
+    template: 'tech_review',
+    createdAt: '2026-12-11T09:00:00.000Z',
+    durationSec: 1800,
+    speakers: { Me: 'Bank' },
+    summaryMarkdown: [
+      '# API Gateway Review',
+      '',
+      '## Architectural Decisions (ADR Summary)',
+      '- ใช้ Envoy เป็น Edge Proxy',
+      '',
+      '## Follow-up Engineering Action Items & Risks',
+      '| Task | Owner | Due | Priority |',
+      '| :--- | :--- | :--- | :--- |',
+      '| ตั้งค่า Rate Limit ใหม่ | Bank | 2026-12-15 | High |',
+      '',
+      '### Key Risks',
+      '- Latency อาจเพิ่มขึ้น 5ms ช่วง cutover',
+    ].join('\n'),
+    decisions: ['ใช้ Envoy เป็น Edge Proxy'],
+    actionItems: [{ title: 'ตั้งค่า Rate Limit ใหม่', owner: 'Bank', dueDate: '2026-12-15', priority: 'High' }],
+    bookmarks: [],
+  };
+
+  const doc = buildReportDocDefinition({ meeting });
+  const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
+  assert.equal((flatText.match(/ใช้ Envoy เป็น Edge Proxy/g) || []).length, 1);
+  assert.equal((flatText.match(/ตั้งค่า Rate Limit ใหม่/g) || []).length, 1);
+  assert.ok(flatText.includes('Key Risks'));
+  assert.ok(flatText.includes('Latency อาจเพิ่มขึ้น 5ms ช่วง cutover'));
+});
+
+test('buildReportDocDefinition merges live bookmarks into Bookmarks & Key Highlights without bottom duplication', () => {
+  const meeting = {
+    id: '2026-12-11-bm-merge',
+    title: 'Product Sync',
+    template: 'general_mom',
+    createdAt: '2026-12-11T09:00:00.000Z',
+    durationSec: 1200,
+    speakers: { Me: 'Bank' },
+    summaryMarkdown: [
+      '# Product Sync',
+      '',
+      '## 1. Executive Summary',
+      '- สรุปภาพรวม',
+      '',
+      '## 4. Bookmarks & Key Highlights',
+      '- **[02:15]** ยืนยันปล่อยฟีเจอร์วันศุกร์',
+      '- **[08:40]** ไฮไลต์เพิ่มเติมที่ AI สรุปจากบทสนทนา',
+    ].join('\n'),
+    decisions: [],
+    actionItems: [],
+    bookmarks: [
+      { id: 'bm-1', timeSec: 135, timestamp: '02:15', tag: 'decision', text: 'ยืนยันปล่อยฟีเจอร์วันศุกร์' },
+    ],
+  };
+
+  const doc = buildReportDocDefinition({ meeting });
+  const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
+  assert.ok(!flatText.includes('BOOKMARKS & LIVE NOTES'), 'Should merge live bookmarks in-place instead of appending duplicate bottom section');
+  assert.equal((flatText.match(/ยืนยันปล่อยฟีเจอร์วันศุกร์/g) || []).length, 1, 'Duplicate bookmark text should appear once');
+  assert.ok(flatText.includes('มติ'), 'Live bookmark tag badge should render');
+  assert.ok(flatText.includes('ไฮไลต์เพิ่มเติมที่ AI สรุปจากบทสนทนา'), 'Unique AI highlight should be preserved');
+});
+
+test('buildReportDocDefinition renders optional actionItems timestamp field directly when no Markdown table exists', () => {
+  const meeting = {
+    id: '2026-12-11-ts-field',
+    title: 'Quick Sync',
+    template: 'general_mom',
+    createdAt: '2026-12-11T09:00:00.000Z',
+    durationSec: 600,
+    speakers: { Me: 'Bank' },
+    summaryMarkdown: '# Quick Sync\n\n## 1. Executive Summary\n- ทดสอบ timestamp field',
+    decisions: [],
+    actionItems: [
+      { title: 'ส่งสเปก API', owner: 'Bank', dueDate: '2026-12-12', priority: 'High', timestamp: '04:20' },
+    ],
+    bookmarks: [],
+  };
+
+  const doc = buildReportDocDefinition({ meeting });
+  const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
+  assert.ok(flatText.includes('อ้างอิงเวลา'));
+  assert.ok(flatText.includes('04:20'));
+});

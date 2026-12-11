@@ -42,6 +42,7 @@ export const ActionItemSchema = z.object({
   owner: z.string().optional(),
   dueDate: z.string().optional(),
   priority: z.string().optional(),
+  timestamp: z.string().optional(),
 });
 
 export const TranscriptSegmentSchema = z.object({

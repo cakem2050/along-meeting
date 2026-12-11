@@ -94,9 +94,10 @@ export function segmentThaiText(raw, { preserveShort = false } = {}) {
   for (const { segment } of seg.segment(text)) {
     if (out.length > 0) {
       const prev = out[out.length - 1];
-      const prevEndsBreak = /[\s\-\/(\[{]$/.test(prev);
-      const currStartsBreak = /^[\s\.,;:!?)\]}\u0E46]/.test(segment);
-      if (!prevEndsBreak && !currStartsBreak) {
+      const prevEndsNoBreak = /[\s:(\[{"'‘“]$/.test(prev);
+      const currStartsNoBreak = /^[\s\.,;:!?\-\u2013\u2014\/)\]}"'’”\u0E46]/.test(segment);
+      const involvesThai = THAI_REGEX.test(prev) || THAI_REGEX.test(segment);
+      if (involvesThai && !prevEndsNoBreak && !currStartsNoBreak) {
         out.push('\u200B');
       }
     }
@@ -275,9 +276,10 @@ function truncateText(text, maxLen = 68) {
 
 /**
  * Parse inline Markdown syntax into an array of pdfmake styled text runs.
- * Supports: `code`, [label](https://...), **bold**, __bold__, *italic*, and [MM:SS] timestamp pills.
+ * Supports: `code`, [label](https://...), **bold**, __bold__, *italic*, and [MM:SS] timestamp pills,
+ * including nested inline code/timestamps inside bold or italic runs.
  */
-export function parseInlineMarkdownRuns(raw, baseStyle = {}) {
+export function parseInlineMarkdownRuns(raw, baseStyle = {}, depth = 0) {
   const text = sanitizePdfText(raw);
   if (!text) return [''];
 
@@ -295,12 +297,17 @@ export function parseInlineMarkdownRuns(raw, baseStyle = {}) {
     }
 
     if (match[1] !== undefined) {
-      // Inline code
+      // Inline code — use NBSP padding so pdfmake never splits an orphaned grey background sliver across lines
       const code = match[1];
       const ascii = isAsciiOnly(code);
+      const inner = ascii
+        ? code.length <= 36
+          ? code.replace(/ /g, '\u00A0')
+          : code
+        : segmentThaiText(code, { preserveShort: true });
       runs.push({
         ...baseStyle,
-        text: ` ${ascii ? code : segmentThaiText(code, { preserveShort: true })} `,
+        text: `\u00A0${inner}\u00A0`,
         font: ascii ? FONT_MONO : FONT_MAIN,
         fontSize: Math.max(8, (baseStyle.fontSize || 9.5) - 1),
         color: COLOR_SLATE_900,
@@ -316,28 +323,43 @@ export function parseInlineMarkdownRuns(raw, baseStyle = {}) {
         decoration: 'underline',
       });
     } else if (match[4] !== undefined || match[5] !== undefined) {
-      // Bold
+      // Bold (recursively parse nested inline code / timestamps / links)
       const boldText = match[4] ?? match[5];
-      runs.push({
+      const boldStyle = {
         ...baseStyle,
-        text: segmentThaiText(boldText),
         bold: true,
         color: baseStyle.color || COLOR_SLATE_900,
-      });
+      };
+      if (depth < 3 && /[`[\]]/.test(boldText)) {
+        runs.push(...parseInlineMarkdownRuns(boldText, boldStyle, depth + 1));
+      } else {
+        runs.push({
+          ...boldStyle,
+          text: segmentThaiText(boldText),
+        });
+      }
     } else if (match[6] !== undefined) {
       // Italic (IBM Plex Sans Thai has no dedicated italic cut; render with subtle emphasis color)
-      runs.push({
+      const italicText = match[6];
+      const italicStyle = {
         ...baseStyle,
-        text: segmentThaiText(match[6]),
         italics: true,
         color: COLOR_SLATE_700,
-      });
+      };
+      if (depth < 3 && /[`[\]]/.test(italicText)) {
+        runs.push(...parseInlineMarkdownRuns(italicText, italicStyle, depth + 1));
+      } else {
+        runs.push({
+          ...italicStyle,
+          text: segmentThaiText(italicText),
+        });
+      }
     } else if (match[7] !== undefined) {
-      // Timestamp pill [04:12]
-      const ts = match[7].replace(/–/g, '-');
+      // Timestamp pill [04:12] — keep unbroken with NBSP padding
+      const ts = match[7].replace(/\s*[–-]\s*/g, '-');
       runs.push({
         ...baseStyle,
-        text: ` ${ts} `,
+        text: `\u00A0${ts}\u00A0`,
         font: FONT_MONO,
         fontSize: 8,
         color: COLOR_SLATE_700,
@@ -475,9 +497,79 @@ function buildPillBadge(text, { bg, color, border, font = FONT_SEMI, fontSize = 
   };
 }
 
-function buildGfmTableNode(headers, rows) {
+function stripInlineMarkdownPlain(raw) {
+  return sanitizePdfText(raw)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .trim();
+}
+
+function computeGfmTableWidths(headers, rows) {
   const colCount = Math.max(1, headers.length);
-  const widths = Array.from({ length: colCount }, () => '*');
+  if (colCount === 1) return ['*'];
+
+  const stats = headers.map((h, colIdx) => {
+    const headerPlain = stripInlineMarkdownPlain(h);
+    const cellLens = rows
+      .map((r) => stripInlineMarkdownPlain(r[colIdx] || '').length)
+      .sort((a, b) => a - b);
+    const maxCell = cellLens.length > 0 ? cellLens[cellLens.length - 1] : 0;
+    const p75Cell =
+      cellLens.length > 0 ? cellLens[Math.min(cellLens.length - 1, Math.floor(cellLens.length * 0.75))] : 0;
+    return { colIdx, headerPlain, headerLen: headerPlain.length, maxCell, p75Cell };
+  });
+
+  const maxP75 = Math.max(1, ...stats.map((s) => s.p75Cell));
+  const widths = stats.map((s) => {
+    const isIndexHeader = /^(#|no\.?|ลำดับ|ข้อ)$/i.test(s.headerPlain);
+    if ((isIndexHeader && s.maxCell <= 4) || (s.headerLen <= 2 && s.maxCell <= 3)) {
+      return 26;
+    }
+
+    const isShortMetaHeader =
+      /(?:priority|ความสำคัญ|status|สถานะ|due|กำหนดส่ง|อ้างอิงเวลา|timestamp|time|ref|estimate)/i.test(
+        s.headerPlain
+      );
+    const isOwnerHeader = /(?:owner|ผู้รับผิดชอบ|assignee|ผู้ดำเนินการ)/i.test(s.headerPlain);
+
+    if (isShortMetaHeader && s.p75Cell <= 24) {
+      return Math.min(78, Math.max(48, Math.round(Math.max(s.headerLen, s.p75Cell) * 4.4 + 16)));
+    }
+    if (isOwnerHeader && s.p75Cell <= 24 && maxP75 >= s.p75Cell * 1.6) {
+      return Math.min(92, Math.max(64, Math.round(Math.max(s.headerLen, s.p75Cell) * 4.4 + 16)));
+    }
+    if (s.maxCell <= 12 && s.headerLen <= 14 && maxP75 >= 26) {
+      return Math.min(68, Math.max(46, Math.round(Math.max(s.headerLen, s.maxCell) * 4.5 + 16)));
+    }
+    return '*';
+  });
+
+  // Ensure at least one flex '*' column exists
+  if (!widths.includes('*')) {
+    let widestIdx = 0;
+    for (let i = 1; i < stats.length; i += 1) {
+      if (stats[i].p75Cell > stats[widestIdx].p75Cell) widestIdx = i;
+    }
+    widths[widestIdx] = '*';
+  }
+
+  // Keep fixed columns within 58% of printable width (511pt) so flex columns never get squished
+  const MAX_FIXED_SUM = 296;
+  let fixedSum = widths.reduce((sum, w) => (typeof w === 'number' ? sum + w : sum), 0);
+  if (fixedSum > MAX_FIXED_SUM) {
+    const scale = MAX_FIXED_SUM / fixedSum;
+    for (let i = 0; i < widths.length; i += 1) {
+      if (typeof widths[i] === 'number') {
+        widths[i] = Math.max(24, Math.floor(widths[i] * scale));
+      }
+    }
+  }
+
+  return widths;
+}
+
+function buildGfmTableNode(headers, rows) {
+  const widths = computeGfmTableWidths(headers, rows);
 
   const headerRow = headers.map((h) => ({
     text: parseInlineMarkdownRuns(h, { fontSize: 8.5, bold: true, color: COLOR_SLATE_900 }),
@@ -928,6 +1020,526 @@ function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsTex
   };
 }
 
+function buildMarkdownH2Heading(title, count = null) {
+  const cleanTitle = String(title || '').trim();
+  let displayTitle = cleanTitle;
+  if (Number.isInteger(count) && count > 0) {
+    const alreadyHasCount = new RegExp(`\\(${count}\\)\\s*$`).test(cleanTitle);
+    if (!alreadyHasCount) {
+      displayTitle = `${cleanTitle} (${count})`;
+    }
+  }
+  return {
+    margin: [0, 10, 0, 5],
+    unbreakable: true,
+    stack: [
+      {
+        text: parseInlineMarkdownRuns(displayTitle, {
+          fontSize: 11.2,
+          bold: true,
+          color: COLOR_SLATE_900,
+        }),
+        margin: [0, 0, 0, 3],
+      },
+      {
+        canvas: [
+          {
+            type: 'line',
+            x1: 0,
+            y1: 0,
+            x2: 511,
+            y2: 0,
+            lineWidth: 0.6,
+            lineColor: COLOR_SLATE_200,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function buildDecisionCards(decisions) {
+  return decisions.map((decision, idx) => ({
+    margin: [0, 0, 0, 5],
+    unbreakable: true,
+    table: {
+      widths: ['*'],
+      body: [
+        [
+          {
+            fillColor: COLOR_SLATE_50,
+            columns: [
+              buildDecisionCircleBadge(idx + 1),
+              {
+                width: '*',
+                text: parseInlineMarkdownRuns(decision, { fontSize: 9.3, color: COLOR_SLATE_900 }),
+              },
+            ],
+            columnGap: 8,
+          },
+        ],
+      ],
+    },
+    layout: {
+      hLineWidth: () => 0.6,
+      vLineWidth: (colIdx) => (colIdx === 0 ? 2.5 : 0.6),
+      hLineColor: () => COLOR_SLATE_200,
+      vLineColor: (colIdx) => (colIdx === 0 ? COLOR_SLATE_900 : COLOR_SLATE_200),
+      paddingLeft: () => 9,
+      paddingRight: () => 10,
+      paddingTop: () => 7,
+      paddingBottom: () => 7,
+    },
+  }));
+}
+
+function buildTimestampCellContent(rawTimestamp, rowBg) {
+  const clean = stripInlineMarkdownPlain(rawTimestamp || '');
+  if (!clean || clean === '-' || clean === '—') {
+    return { text: '—', alignment: 'center', fontSize: 8, color: COLOR_SLATE_400, fillColor: rowBg };
+  }
+  const tsMatches = clean.match(/\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?/g);
+  if (tsMatches && tsMatches.length > 0) {
+    const runs = [];
+    tsMatches.forEach((ts, idx) => {
+      if (idx > 0) runs.push('\n');
+      const normalized = ts.replace(/\s*[–-]\s*/g, '-');
+      runs.push({
+        text: `\u00A0${normalized}\u00A0`,
+        font: FONT_MONO,
+        fontSize: 7.5,
+        color: COLOR_SLATE_700,
+        background: COLOR_SLATE_100,
+      });
+    });
+    return { text: runs, alignment: 'center', lineHeight: 1.45, fillColor: rowBg };
+  }
+  return {
+    text: isAsciiOnly(clean) ? clean : segmentThaiText(clean, { preserveShort: true }),
+    font: isAsciiOnly(clean) ? FONT_MONO : FONT_MAIN,
+    fontSize: 7.8,
+    color: COLOR_SLATE_700,
+    alignment: 'center',
+    fillColor: rowBg,
+  };
+}
+
+function buildActionItemsTable(actionItems) {
+  const hasTimestamps = actionItems.some((item) => Boolean(String(item?.timestamp || '').trim()));
+  const headerRow = [
+    { text: '#', bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+    { text: segmentThaiText('งานที่ต้องดำเนินการ (Task)'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+    { text: segmentThaiText('ผู้รับผิดชอบ'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+    { text: segmentThaiText('กำหนดส่ง'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+    { text: segmentThaiText('ความสำคัญ'), bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+    ...(hasTimestamps
+      ? [
+          {
+            text: segmentThaiText('อ้างอิงเวลา'),
+            bold: true,
+            fontSize: 8.2,
+            alignment: 'center',
+            fillColor: COLOR_SLATE_100,
+            color: COLOR_SLATE_900,
+          },
+        ]
+      : []),
+  ];
+
+  const bodyRows = actionItems.map((item, idx) => {
+    const rowBg = idx % 2 === 1 ? COLOR_SLATE_50 : '#ffffff';
+    const dueRaw = sanitizePdfText(item.dueDate || 'TBD');
+    const dueAscii = isAsciiOnly(dueRaw);
+    let priorityCell;
+    if (item.priority) {
+      const ps = priorityStyle(item.priority);
+      priorityCell = {
+        fillColor: rowBg,
+        columns: [
+          { width: '*', text: '' },
+          {
+            width: 'auto',
+            ...buildPillBadge(String(item.priority).toUpperCase(), {
+              bg: ps.bg,
+              color: ps.color,
+              border: ps.border,
+              fontSize: 7.2,
+            }),
+          },
+          { width: '*', text: '' },
+        ],
+      };
+    } else {
+      priorityCell = { text: '—', alignment: 'center', color: COLOR_SLATE_400, fillColor: rowBg };
+    }
+
+    return [
+      { text: String(idx + 1), alignment: 'center', font: FONT_SEMI, fontSize: 8.5, color: COLOR_SLATE_500, fillColor: rowBg },
+      { text: parseInlineMarkdownRuns(item.title || '', { fontSize: 8.8, color: COLOR_SLATE_900 }), fillColor: rowBg },
+      { text: segmentThaiText(item.owner || 'TBD'), fontSize: 8.6, color: COLOR_SLATE_800, fillColor: rowBg },
+      {
+        text: dueAscii ? dueRaw : segmentThaiText(dueRaw),
+        font: dueAscii ? FONT_MONO : FONT_MAIN,
+        fontSize: 8.2,
+        color: COLOR_SLATE_700,
+        fillColor: rowBg,
+      },
+      priorityCell,
+      ...(hasTimestamps ? [buildTimestampCellContent(item.timestamp, rowBg)] : []),
+    ];
+  });
+
+  return {
+    margin: [0, 2, 0, 10],
+    table: {
+      headerRows: 1,
+      dontBreakRows: true,
+      widths: hasTimestamps ? [22, '*', 76, 56, 48, 60] : [24, '*', 90, 66, 56],
+      body: [headerRow, ...bodyRows],
+    },
+    layout: {
+      hLineWidth: (idx) => (idx === 0 || idx === 1 ? 0.8 : 0.5),
+      vLineWidth: () => 0.5,
+      hLineColor: (idx) => (idx <= 1 ? COLOR_SLATE_300 : COLOR_SLATE_200),
+      vLineColor: () => COLOR_SLATE_200,
+      paddingLeft: () => 5.5,
+      paddingRight: () => 5.5,
+      paddingTop: () => 5.5,
+      paddingBottom: () => 5.5,
+    },
+  };
+}
+
+function buildBookmarksTable(bookmarks) {
+  const bookmarkRows = bookmarks.map((bm) => {
+    const ts = sanitizePdfText(bm.timestamp || formatTimestamp(bm.timeSec));
+    const tsAscii = isAsciiOnly(ts);
+    const tStyle = tagStyle(bm.tag);
+    return [
+      {
+        stack: [
+          buildPillBadge(ts, {
+            bg: COLOR_SLATE_100,
+            color: COLOR_SLATE_700,
+            border: COLOR_SLATE_200,
+            font: tsAscii ? FONT_MONO : FONT_MAIN,
+            fontSize: 7.5,
+          }),
+        ],
+      },
+      {
+        stack: [
+          buildPillBadge(tStyle.label, {
+            bg: tStyle.bg,
+            color: tStyle.color,
+            fontSize: 7.3,
+          }),
+        ],
+      },
+      {
+        text: parseInlineMarkdownRuns(bm.text || '', { fontSize: 8.9, color: COLOR_SLATE_800 }),
+        margin: [0, 1, 0, 0],
+      },
+    ];
+  });
+
+  return {
+    margin: [0, 2, 0, 8],
+    table: {
+      dontBreakRows: true,
+      widths: [54, 58, '*'],
+      body: bookmarkRows,
+    },
+    layout: {
+      hLineWidth: (idx, node) => (idx === 0 || idx === node.table.body.length ? 0 : 0.5),
+      vLineWidth: () => 0,
+      hLineColor: () => COLOR_SLATE_100,
+      paddingLeft: () => 3,
+      paddingRight: () => 4,
+      paddingTop: () => 4.5,
+      paddingBottom: () => 4.5,
+    },
+  };
+}
+
+const GENERIC_PARTICIPANT_RE =
+  /^(?:—|-|me(?:\s*\(mic\))?|participant(?:\(s\)|s)?|speaker(?:\s*\d+)?)$/i;
+
+function isGenericParticipantsText(text) {
+  const parts = String(text || '')
+    .split(/[,、]/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return true;
+  return parts.every((p) => GENERIC_PARTICIPANT_RE.test(p));
+}
+
+function extractLeadingSummaryMeta(markdown) {
+  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
+  let metaLineIdx = -1;
+  let participants = null;
+  let seenH1 = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (!seenH1 && /^#\s+/.test(trimmed)) {
+      seenH1 = true;
+      continue;
+    }
+    if (/^#{2,4}\s+/.test(trimmed)) break;
+
+    const plainLine = stripInlineMarkdownPlain(trimmed.replace(/^[-*+]\s+/, ''));
+    if (plainLine.includes('|')) {
+      const hasDate = /(?:วันที่|date)\s*:/i.test(plainLine);
+      const hasDuration = /(?:ระยะเวลา|duration)\s*:/i.test(plainLine);
+      const hasParticipants = /(?:ผู้เข้าร่วม|participants?|attendees?)\s*:/i.test(plainLine);
+      if ([hasDate, hasDuration, hasParticipants].filter(Boolean).length >= 2) {
+        metaLineIdx = i;
+        const segments = plainLine.split('|').map((s) => s.trim());
+        const partSeg = segments.find((s) => /^(?:ผู้เข้าร่วม|participants?|attendees?)\s*:/i.test(s));
+        if (partSeg) {
+          let rawVal = partSeg.replace(/^(?:ผู้เข้าร่วม|participants?|attendees?)\s*:/i, '').trim();
+          // Strip leading generic prefix like "Participant(s) — ..." when actual names follow
+          const prefixMatch = rawVal.match(
+            /^(?:me(?:\s*\(mic\))?(?:\s*,\s*)?)?(?:participant(?:\(s\)|s)?|speaker(?:\s*\d+)?)\s*[—–\-:]\s*(.+)$/i
+          );
+          if (prefixMatch && prefixMatch[1].trim()) {
+            rawVal = prefixMatch[1].trim();
+          }
+          if (rawVal) participants = rawVal;
+        }
+      }
+    }
+    break;
+  }
+
+  if (metaLineIdx === -1) {
+    return { cleanedMarkdown: String(markdown || ''), participants: null };
+  }
+
+  const remaining = [...lines.slice(0, metaLineIdx), ...lines.slice(metaLineIdx + 1)];
+  return { cleanedMarkdown: remaining.join('\n'), participants };
+}
+
+function classifySummarySectionKind(headingText) {
+  const plain = stripInlineMarkdownPlain(headingText);
+  if (/(?:action\s+items?|committed\s*\/?\s*new\s+tasks?|follow-?up.*tasks?|รายการงานติดตาม|งานที่ต้องดำเนินการ)/i.test(plain)) {
+    return 'action_items';
+  }
+  if (/(?:key\s+decisions|architectural\s+decisions|decisions?(?:\s*&\s*scope\s*changes)?|\badr\b|มติ(?:ที่ประชุม)?)/i.test(plain)) {
+    return 'decisions';
+  }
+  if (/(?:bookmarks?|key\s+highlights?|customer\s+quotes?|โน้ตสำคัญ)/i.test(plain)) {
+    return 'bookmarks';
+  }
+  return null;
+}
+
+function splitSummarySections(markdown) {
+  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
+  const preambleLines = [];
+  const sections = [];
+  let current = null;
+  let inFence = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      if (current) current.bodyLines.push(line);
+      else preambleLines.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const h2Match = trimmed.match(/^##\s+(.+)$/);
+      if (h2Match) {
+        const headingText = h2Match[1].trim();
+        current = {
+          headingText,
+          kind: classifySummarySectionKind(headingText),
+          bodyLines: [],
+        };
+        sections.push(current);
+        continue;
+      }
+    }
+
+    if (current) current.bodyLines.push(line);
+    else preambleLines.push(line);
+  }
+
+  return { preambleLines, sections };
+}
+
+function tokenizeForSimilarity(text) {
+  const clean = stripInlineMarkdownPlain(text)
+    .toLowerCase()
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?\]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .trim();
+  if (!clean) return new Set();
+  const seg = getThaiSegmenter();
+  if (seg && THAI_REGEX.test(clean)) {
+    const tokens = new Set();
+    for (const { segment } of seg.segment(clean)) {
+      const t = segment.trim();
+      if (t.length >= 2) tokens.add(t);
+    }
+    return tokens;
+  }
+  return new Set(clean.split(/\s+/).filter((t) => t.length >= 2));
+}
+
+function tokenOverlapScore(a, b) {
+  const normA = stripInlineMarkdownPlain(a).toLowerCase().replace(/\s+/g, ' ');
+  const normB = stripInlineMarkdownPlain(b).toLowerCase().replace(/\s+/g, ' ');
+  if (!normA || !normB) return 0;
+  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return 1;
+  const setA = tokenizeForSimilarity(normA);
+  const setB = tokenizeForSimilarity(normB);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let inter = 0;
+  for (const t of setA) {
+    if (setB.has(t)) inter += 1;
+  }
+  return inter / Math.min(setA.size, setB.size);
+}
+
+function extractActionTableRows(bodyLines) {
+  for (let i = 0; i < bodyLines.length; i += 1) {
+    const line = bodyLines[i];
+    if (line.includes('|') && i + 1 < bodyLines.length && isTableDivider(bodyLines[i + 1])) {
+      const headers = parseTableRow(line);
+      const taskColIdx = Math.max(
+        0,
+        headers.findIndex((h) => /(?:งาน|task|action|รายการ|activity)/i.test(stripInlineMarkdownPlain(h)))
+      );
+      const tsColIdx = headers.findIndex((h) =>
+        /(?:อ้างอิง|เวลา|time|timestamp|ref)/i.test(stripInlineMarkdownPlain(h))
+      );
+      const rows = [];
+      let j = i + 2;
+      while (j < bodyLines.length && bodyLines[j].trim() && bodyLines[j].includes('|')) {
+        const cells = parseTableRow(bodyLines[j]);
+        rows.push({
+          task: cells[taskColIdx] || '',
+          timestamp: tsColIdx >= 0 ? cells[tsColIdx] || '' : '',
+        });
+        j += 1;
+      }
+      return { startIdx: i, endIdx: j, rows };
+    }
+  }
+  return null;
+}
+
+function enrichActionItemsWithTimestamps(actionItems, mdRows) {
+  if (!Array.isArray(actionItems) || actionItems.length === 0) return [];
+  if (!Array.isArray(mdRows) || mdRows.length === 0) return actionItems;
+
+  const usedMd = new Set();
+  return actionItems.map((item, idx) => {
+    if (item && String(item.timestamp || '').trim()) return item;
+
+    let matchedRow = null;
+    if (
+      mdRows.length === actionItems.length &&
+      !usedMd.has(idx) &&
+      tokenOverlapScore(item?.title || '', mdRows[idx]?.task || '') >= 0.25
+    ) {
+      matchedRow = mdRows[idx];
+      usedMd.add(idx);
+    } else {
+      let bestScore = 0;
+      let bestIdx = -1;
+      for (let m = 0; m < mdRows.length; m += 1) {
+        if (usedMd.has(m)) continue;
+        const score = tokenOverlapScore(item?.title || '', mdRows[m]?.task || '');
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = m;
+        }
+      }
+      if (bestIdx >= 0 && bestScore >= 0.4) {
+        matchedRow = mdRows[bestIdx];
+        usedMd.add(bestIdx);
+      }
+    }
+
+    const ts = matchedRow ? stripInlineMarkdownPlain(matchedRow.timestamp) : '';
+    return ts && ts !== '-' && ts !== '—' ? { ...item, timestamp: ts } : item;
+  });
+}
+
+function stripPrimarySectionBlock(bodyLines, mode) {
+  if (mode === 'action_items') {
+    const tableInfo = extractActionTableRows(bodyLines);
+    if (tableInfo) {
+      return [...bodyLines.slice(0, tableInfo.startIdx), ...bodyLines.slice(tableInfo.endIdx)];
+    }
+  }
+
+  // Strip the primary top-level list block before any H3/H4 subheading; keep subsections and non-list notes
+  const kept = [];
+  let inSubsection = false;
+  let strippedList = false;
+  let inFence = false;
+
+  for (let i = 0; i < bodyLines.length; i += 1) {
+    const line = bodyLines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      kept.push(line);
+      continue;
+    }
+    if (!inFence && /^#{3,4}\s+/.test(trimmed)) {
+      inSubsection = true;
+      kept.push(line);
+      continue;
+    }
+    if (!inFence && !inSubsection && (/^[-*+]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed))) {
+      strippedList = true;
+      continue;
+    }
+    if (!inFence && !inSubsection && strippedList && !trimmed) {
+      continue;
+    }
+    kept.push(line);
+  }
+
+  return kept;
+}
+
+function filterDuplicateBookmarkLines(bodyLines, bookmarks) {
+  if (!Array.isArray(bookmarks) || bookmarks.length === 0) return bodyLines;
+
+  return bodyLines.filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return true;
+    // Remove "no bookmarks recorded" placeholder when actual live bookmarks exist
+    if (/^\(?ไม่มี\s*Bookmark/i.test(stripInlineMarkdownPlain(trimmed))) {
+      return false;
+    }
+    if (!/^[-*+]\s+/.test(trimmed) && !/^\d+\.\s+/.test(trimmed)) {
+      return true;
+    }
+    const lineBody = trimmed.replace(/^(?:[-*+]|\d+\.)\s+/, '');
+    const lineTsMatch = lineBody.match(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/);
+    const lineTs = lineTsMatch ? lineTsMatch[1] : null;
+
+    for (const bm of bookmarks) {
+      const bmTs = sanitizePdfText(bm.timestamp || formatTimestamp(bm.timeSec)).trim();
+      const score = tokenOverlapScore(lineBody, bm.text || '');
+      if (score >= 0.55) return false;
+      if (lineTs && bmTs && lineTs === bmTs && score >= 0.3) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Build a complete pdfmake Executive A4 document definition for a meeting report.
  */
@@ -954,12 +1566,80 @@ export function buildReportDocDefinition({
         .filter((v) => typeof v === 'string' && v.trim())
     ),
   ];
-  const participantsText = participantLabels.length > 0 ? participantLabels.join(', ') : '—';
+  let participantsText = participantLabels.length > 0 ? participantLabels.join(', ') : '—';
 
-  const summaryNodes = markdownToPdfNodes(meeting.summaryMarkdown || '', { stripFirstH1: true });
+  const { cleanedMarkdown, participants: metaParticipants } = extractLeadingSummaryMeta(
+    meeting.summaryMarkdown || ''
+  );
+  if (
+    metaParticipants &&
+    (isGenericParticipantsText(participantsText) || metaParticipants.length > participantsText.length)
+  ) {
+    participantsText = metaParticipants;
+  }
+
   const decisions = Array.isArray(meeting.decisions) ? meeting.decisions.filter(Boolean) : [];
-  const actionItems = Array.isArray(meeting.actionItems) ? meeting.actionItems : [];
+  const rawActionItems = Array.isArray(meeting.actionItems) ? meeting.actionItems : [];
   const bookmarks = Array.isArray(meeting.bookmarks) ? meeting.bookmarks : [];
+
+  const { preambleLines, sections } = splitSummarySections(cleanedMarkdown);
+
+  let placedDecisions = false;
+  let placedActionItems = false;
+  let placedBookmarks = false;
+  let enrichedActionItems = rawActionItems;
+
+  const summaryNodes = [];
+  const preambleText = preambleLines.join('\n').trim();
+  if (preambleText) {
+    summaryNodes.push(...markdownToPdfNodes(preambleText, { stripFirstH1: true }));
+  }
+
+  for (const section of sections) {
+    if (section.kind === 'decisions' && decisions.length > 0 && !placedDecisions) {
+      placedDecisions = true;
+      summaryNodes.push(buildMarkdownH2Heading(section.headingText, decisions.length));
+      summaryNodes.push(...buildDecisionCards(decisions));
+      const leftover = stripPrimarySectionBlock(section.bodyLines, 'decisions').join('\n').trim();
+      if (leftover) {
+        summaryNodes.push(...markdownToPdfNodes(leftover));
+      }
+      continue;
+    }
+
+    if (section.kind === 'action_items' && rawActionItems.length > 0 && !placedActionItems) {
+      placedActionItems = true;
+      const tableInfo = extractActionTableRows(section.bodyLines);
+      enrichedActionItems = enrichActionItemsWithTimestamps(rawActionItems, tableInfo?.rows || []);
+      summaryNodes.push(buildMarkdownH2Heading(section.headingText, enrichedActionItems.length));
+      summaryNodes.push(buildActionItemsTable(enrichedActionItems));
+      const leftover = stripPrimarySectionBlock(section.bodyLines, 'action_items').join('\n').trim();
+      if (leftover) {
+        summaryNodes.push(...markdownToPdfNodes(leftover));
+      }
+      continue;
+    }
+
+    if (section.kind === 'bookmarks' && bookmarks.length > 0 && !placedBookmarks) {
+      placedBookmarks = true;
+      summaryNodes.push(buildMarkdownH2Heading(section.headingText));
+      summaryNodes.push(buildBookmarksTable(bookmarks));
+      const remainingHighlights = filterDuplicateBookmarkLines(section.bodyLines, bookmarks)
+        .join('\n')
+        .trim();
+      if (remainingHighlights) {
+        summaryNodes.push(...markdownToPdfNodes(remainingHighlights));
+      }
+      continue;
+    }
+
+    // Regular Markdown section (or structured array empty)
+    summaryNodes.push(buildMarkdownH2Heading(section.headingText));
+    const bodyText = section.bodyLines.join('\n').trim();
+    if (bodyText) {
+      summaryNodes.push(...markdownToPdfNodes(bodyText));
+    }
+  }
 
   const headerLeft = segmentThaiText(truncateText(orgName || 'Along Meeting', 42));
   const headerRight = segmentThaiText(truncateText(meeting.title || 'Meeting Report', 54));
@@ -980,7 +1660,7 @@ export function buildReportDocDefinition({
     })
   );
 
-  // Summary Section
+  // Summary Section (with in-place upgraded Decisions / Action Items / Bookmarks)
   content.push(buildSectionHeading('MEETING SUMMARY', 'สรุปเนื้อหาการประชุม'));
   if (summaryNodes.length > 0) {
     content.push(...summaryNodes);
@@ -988,172 +1668,22 @@ export function buildReportDocDefinition({
     content.push({ text: segmentThaiText('ไม่มีเนื้อหาสรุป'), color: COLOR_SLATE_400, margin: [0, 0, 0, 8] });
   }
 
-  // Key Decisions Section
-  if (decisions.length > 0) {
+  // Fallback Key Decisions Section (only when not already placed in-place inside summary.md)
+  if (!placedDecisions && decisions.length > 0) {
     content.push(buildSectionHeading('KEY DECISIONS', `มติที่ประชุม (${decisions.length})`));
-    decisions.forEach((decision, idx) => {
-      content.push({
-        margin: [0, 0, 0, 5],
-        unbreakable: true,
-        table: {
-          widths: ['*'],
-          body: [
-            [
-              {
-                fillColor: COLOR_SLATE_50,
-                columns: [
-                  buildDecisionCircleBadge(idx + 1),
-                  {
-                    width: '*',
-                    text: parseInlineMarkdownRuns(decision, { fontSize: 9.3, color: COLOR_SLATE_900 }),
-                  },
-                ],
-                columnGap: 8,
-              },
-            ],
-          ],
-        },
-        layout: {
-          hLineWidth: () => 0.6,
-          vLineWidth: (colIdx) => (colIdx === 0 ? 2.5 : 0.6),
-          hLineColor: () => COLOR_SLATE_200,
-          vLineColor: (colIdx) => (colIdx === 0 ? COLOR_SLATE_900 : COLOR_SLATE_200),
-          paddingLeft: () => 9,
-          paddingRight: () => 10,
-          paddingTop: () => 7,
-          paddingBottom: () => 7,
-        },
-      });
-    });
+    content.push(...buildDecisionCards(decisions));
   }
 
-  // Action Items Section
-  if (actionItems.length > 0) {
-    content.push(buildSectionHeading('ACTION ITEMS', `รายการงานติดตาม (${actionItems.length})`));
-    const actionBody = [
-      [
-        { text: '#', bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
-        { text: segmentThaiText('งานที่ต้องดำเนินการ (Task)'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
-        { text: segmentThaiText('ผู้รับผิดชอบ'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
-        { text: segmentThaiText('กำหนดส่ง'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
-        { text: segmentThaiText('ความสำคัญ'), bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
-      ],
-      ...actionItems.map((item, idx) => {
-        const rowBg = idx % 2 === 1 ? COLOR_SLATE_50 : '#ffffff';
-        const dueRaw = sanitizePdfText(item.dueDate || 'TBD');
-        const dueAscii = isAsciiOnly(dueRaw);
-        let priorityCell;
-        if (item.priority) {
-          const ps = priorityStyle(item.priority);
-          priorityCell = {
-            fillColor: rowBg,
-            columns: [
-              { width: '*', text: '' },
-              {
-                width: 'auto',
-                ...buildPillBadge(String(item.priority).toUpperCase(), {
-                  bg: ps.bg,
-                  color: ps.color,
-                  border: ps.border,
-                  fontSize: 7.2,
-                }),
-              },
-              { width: '*', text: '' },
-            ],
-          };
-        } else {
-          priorityCell = { text: '—', alignment: 'center', color: COLOR_SLATE_400, fillColor: rowBg };
-        }
-
-        return [
-          { text: String(idx + 1), alignment: 'center', font: FONT_SEMI, fontSize: 8.5, color: COLOR_SLATE_500, fillColor: rowBg },
-          { text: parseInlineMarkdownRuns(item.title || '', { fontSize: 8.8, color: COLOR_SLATE_900 }), fillColor: rowBg },
-          { text: segmentThaiText(item.owner || 'TBD'), fontSize: 8.6, color: COLOR_SLATE_800, fillColor: rowBg },
-          {
-            text: dueAscii ? dueRaw : segmentThaiText(dueRaw),
-            font: dueAscii ? FONT_MONO : FONT_MAIN,
-            fontSize: 8.2,
-            color: COLOR_SLATE_700,
-            fillColor: rowBg,
-          },
-          priorityCell,
-        ];
-      }),
-    ];
-
-    content.push({
-      margin: [0, 2, 0, 10],
-      table: {
-        headerRows: 1,
-        dontBreakRows: true,
-        widths: [24, '*', 90, 66, 56],
-        body: actionBody,
-      },
-      layout: {
-        hLineWidth: (idx) => (idx === 0 || idx === 1 ? 0.8 : 0.5),
-        vLineWidth: () => 0.5,
-        hLineColor: (idx) => (idx <= 1 ? COLOR_SLATE_300 : COLOR_SLATE_200),
-        vLineColor: () => COLOR_SLATE_200,
-        paddingLeft: () => 6,
-        paddingRight: () => 6,
-        paddingTop: () => 5.5,
-        paddingBottom: () => 5.5,
-      },
-    });
+  // Fallback Action Items Section (only when not already placed in-place inside summary.md)
+  if (!placedActionItems && enrichedActionItems.length > 0) {
+    content.push(buildSectionHeading('ACTION ITEMS', `รายการงานติดตาม (${enrichedActionItems.length})`));
+    content.push(buildActionItemsTable(enrichedActionItems));
   }
 
-  // Bookmarks Section
-  if (bookmarks.length > 0) {
+  // Fallback Bookmarks Section (only when not already merged into summary.md)
+  if (!placedBookmarks && bookmarks.length > 0) {
     content.push(buildSectionHeading('BOOKMARKS & LIVE NOTES', `โน้ตสำคัญระหว่างประชุม (${bookmarks.length})`));
-    const bookmarkRows = bookmarks.map((bm) => {
-      const ts = sanitizePdfText(bm.timestamp || formatTimestamp(bm.timeSec));
-      const tsAscii = isAsciiOnly(ts);
-      const tStyle = tagStyle(bm.tag);
-      return [
-        {
-          stack: [
-            buildPillBadge(ts, {
-              bg: COLOR_SLATE_100,
-              color: COLOR_SLATE_700,
-              border: COLOR_SLATE_200,
-              font: tsAscii ? FONT_MONO : FONT_MAIN,
-              fontSize: 7.5,
-            }),
-          ],
-        },
-        {
-          stack: [
-            buildPillBadge(tStyle.label, {
-              bg: tStyle.bg,
-              color: tStyle.color,
-              fontSize: 7.3,
-            }),
-          ],
-        },
-        {
-          text: parseInlineMarkdownRuns(bm.text || '', { fontSize: 8.9, color: COLOR_SLATE_800 }),
-          margin: [0, 1, 0, 0],
-        },
-      ];
-    });
-
-    content.push({
-      margin: [0, 2, 0, 10],
-      table: {
-        dontBreakRows: true,
-        widths: [54, 58, '*'],
-        body: bookmarkRows,
-      },
-      layout: {
-        hLineWidth: (idx, node) => (idx === 0 || idx === node.table.body.length ? 0 : 0.5),
-        vLineWidth: () => 0,
-        hLineColor: () => COLOR_SLATE_100,
-        paddingLeft: () => 3,
-        paddingRight: () => 4,
-        paddingTop: () => 4.5,
-        paddingBottom: () => 4.5,
-      },
-    });
+    content.push(buildBookmarksTable(bookmarks));
   }
 
   // Optional Appendix: Full Transcript
