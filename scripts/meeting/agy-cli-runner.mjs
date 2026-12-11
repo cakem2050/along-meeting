@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,11 +7,21 @@ import { isExistingDirectory, normalizeUserDirPath } from './project-picker.mjs'
 
 export const AGY_INSTALL_UNIX_CMD = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
 export const AGY_INSTALL_WIN_CMD = 'irm https://antigravity.google/cli/install.ps1 | iex';
+export const AGY_SESSION_MCP_ALLOW_RULES = [
+  'mcp(along-meeting_meeting/*)',
+  'mcp(meeting/*)',
+];
 const AGY_JOB_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_STDERR_CHARS = 4000;
 
 const AUTH_ERROR_RE =
   /(authentication required|not authenticated|not logged in|login required|please run [`'"]?agy[`'"]?|sign in|unauthenticated|credentials? not found|keyring|unauthorized|\b401\b)/i;
+
+const MCP_PERMISSION_ERROR_RE =
+  /(required the ["']?mcp["']? permission|headless mode cannot prompt|auto-denied[\s\S]{0,80}\bmcp\b|\bmcp\b[\s\S]{0,80}auto-denied|\bmcp\b\s+permission\s+(?:was\s+)?denied)/i;
+
+const UNSUPPORTED_SETTINGS_FLAG_RE =
+  /(?:flag provided but not defined|unknown flag|unrecognized (?:option|flag))[^\n]*-?-?settings\b/i;
 
 function expandHome(rawPath) {
   const trimmed = String(rawPath || '').trim();
@@ -159,6 +170,27 @@ export function detectAgyCli(
 
 export function isAuthRequiredError(text) {
   return AUTH_ERROR_RE.test(String(text || ''));
+}
+
+export function isMcpPermissionError(text) {
+  return MCP_PERMISSION_ERROR_RE.test(String(text || ''));
+}
+
+export function isUnsupportedSettingsFlagError(text) {
+  return UNSUPPORTED_SETTINGS_FLAG_RE.test(String(text || ''));
+}
+
+/**
+ * Least-privilege session-only settings passed via `agy --settings` (never persisted)
+ * so headless `agy -p` can call Along Meeting's own MCP tools without interactive prompts
+ * or `--dangerously-skip-permissions`.
+ */
+export function buildAgySessionSettings() {
+  return {
+    permissions: {
+      allow: [...AGY_SESSION_MCP_ALLOW_RULES],
+    },
+  };
 }
 
 function describeToolStep(toolName, argsObj) {
@@ -488,6 +520,15 @@ export class AgyCliRunner {
       clearTimeout(control.timeoutTimer);
       control.timeoutTimer = null;
     }
+    if (control.tempSettingsFile) {
+      const tmpFile = control.tempSettingsFile;
+      control.tempSettingsFile = null;
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
     const hadProc = Boolean(
       control.proc && control.proc.exitCode === null && control.proc.signalCode === null
     );
@@ -521,39 +562,29 @@ export class AgyCliRunner {
     const modelArg = resolveAgyCliModelArg(model);
     const resolvedProject = normalizeUserDirPath(projectPath || '');
     const cwd = resolvedProject && isExistingDirectory(resolvedProject) ? resolvedProject : os.homedir();
-
-    const args = [
-      '-p',
-      cleanPrompt,
-      '--mode',
-      'auto',
-      '--output-format',
-      'stream-json',
-      ...(modelArg ? ['--model', modelArg] : []),
-    ];
-
-    const proc = this.spawnFn(binaryPath, args, {
-      cwd,
-      env: buildAgySpawnEnv(this.env, this.platform),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      ...(this.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath) ? { shell: true } : {}),
-    });
+    const useShell = this.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath);
+    const sessionSettingsJson = JSON.stringify(buildAgySessionSettings());
 
     const control = {
       meetingId,
-      proc,
+      proc: null,
       cancelled: false,
       timedOut: false,
       timeoutTimer: null,
+      tempSettingsFile: null,
     };
     this.activeControls.set(meetingId, control);
 
-    let stdoutBuffer = '';
-    let stderrBuffer = '';
-    let stderrText = '';
-    let lastErrorFromStream = '';
-    let settled = false;
+    const cleanupTempSettings = () => {
+      if (!control.tempSettingsFile) return;
+      const tmpFile = control.tempSettingsFile;
+      control.tempSettingsFile = null;
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    };
 
     const emitLog = (level, message, detail = null) => {
       if (typeof onLog !== 'function') return;
@@ -574,9 +605,11 @@ export class AgyCliRunner {
       modelArg ? `model: ${modelArg}` : 'model: ค่าเริ่มต้นของ agy'
     );
 
+    let settled = false;
     const finalize = (payload) => {
       if (settled) return;
       settled = true;
+      cleanupTempSettings();
       if (control.timeoutTimer) {
         clearTimeout(control.timeoutTimer);
         control.timeoutTimer = null;
@@ -597,112 +630,186 @@ export class AgyCliRunner {
       if (settled) return;
       control.timedOut = true;
       emitLog('error', 'หมดเวลาการทำงาน (Timeout 10 นาที) — กำลังหยุดโปรเซส agy');
-      terminateChildProcess(proc);
+      terminateChildProcess(control.proc);
     }, this.timeoutMs);
     if (typeof control.timeoutTimer.unref === 'function') {
       control.timeoutTimer.unref();
     }
 
-    const handleLine = (rawLine) => {
-      const ev = parseAgyStreamLine(rawLine);
-      if (!ev) return;
-      if (ev.kind === 'error' && ev.error) {
-        lastErrorFromStream = ev.error;
-        emitLog('error', ev.error);
-        return;
+    const buildSpawnArgs = (includeSettings) => {
+      const baseArgs = [
+        '-p',
+        cleanPrompt,
+        '--mode',
+        'auto',
+        '--output-format',
+        'stream-json',
+        ...(modelArg ? ['--model', modelArg] : []),
+      ];
+      if (!includeSettings) return baseArgs;
+
+      let settingsValue = sessionSettingsJson;
+      if (useShell) {
+        // Avoid cmd.exe quote mangling for .cmd/.bat wrappers by passing a temp JSON file path
+        const tmpFile = path.join(
+          os.tmpdir(),
+          `along-meeting-agy-settings-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`
+        );
+        try {
+          fs.writeFileSync(tmpFile, `${sessionSettingsJson}\n`, 'utf-8');
+          control.tempSettingsFile = tmpFile;
+          settingsValue = tmpFile;
+        } catch {
+          // fall back to inline JSON if temp write fails
+        }
       }
-      if (ev.kind === 'result') {
-        if (ev.isError && ev.error) {
+      return [...baseArgs, '--settings', settingsValue];
+    };
+
+    const launchAttempt = (includeSettings) => {
+      const args = buildSpawnArgs(includeSettings);
+      const proc = this.spawnFn(binaryPath, args, {
+        cwd,
+        env: buildAgySpawnEnv(this.env, this.platform),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(useShell ? { shell: true } : {}),
+      });
+      control.proc = proc;
+
+      let stdoutBuffer = '';
+      let stderrBuffer = '';
+      let stderrText = '';
+      let lastErrorFromStream = '';
+      let lastResultText = '';
+
+      const handleLine = (rawLine) => {
+        const ev = parseAgyStreamLine(rawLine);
+        if (!ev) return;
+        if (ev.kind === 'error' && ev.error) {
           lastErrorFromStream = ev.error;
           emitLog('error', ev.error);
-        } else {
-          emitLog('info', 'Antigravity CLI ประมวลผลเสร็จสิ้น', ev.text ? ev.text.slice(0, 140) : null);
+          return;
         }
-        return;
+        if (ev.kind === 'result') {
+          if (ev.text) lastResultText = ev.text;
+          if (ev.isError && ev.error) {
+            lastErrorFromStream = ev.error;
+            emitLog('error', ev.error);
+          } else {
+            emitLog('info', 'Antigravity CLI ประมวลผลเสร็จสิ้น', ev.text ? ev.text.slice(0, 140) : null);
+          }
+          return;
+        }
+        if (ev.kind === 'init' && ev.message) {
+          emitLog('info', 'เชื่อมต่อ Antigravity CLI (agy) สำเร็จ');
+          if (typeof onProgress === 'function') onProgress(ev.message, ev);
+          return;
+        }
+        if (ev.kind === 'progress' && ev.message) {
+          emitLog('step', ev.message, ev.detail || null);
+          if (typeof onProgress === 'function') onProgress(ev.message, ev);
+        }
+      };
+
+      const handleStderrLine = (rawLine) => {
+        const clean = String(rawLine || '').trim();
+        if (!clean) return;
+        const isErr = /error|failed|invalid|denied|unauthenticated|authentication required/i.test(clean);
+        emitLog(isErr ? 'error' : 'warn', clean.slice(0, 240));
+      };
+
+      if (proc.stdout) {
+        proc.stdout.on('data', (chunk) => {
+          stdoutBuffer += chunk.toString('utf-8');
+          let idx = stdoutBuffer.indexOf('\n');
+          while (idx !== -1) {
+            const line = stdoutBuffer.slice(0, idx);
+            stdoutBuffer = stdoutBuffer.slice(idx + 1);
+            handleLine(line);
+            idx = stdoutBuffer.indexOf('\n');
+          }
+        });
       }
-      if (ev.kind === 'init' && ev.message) {
-        emitLog('info', 'เชื่อมต่อ Antigravity CLI (agy) สำเร็จ');
-        if (typeof onProgress === 'function') onProgress(ev.message, ev);
-        return;
+
+      if (proc.stderr) {
+        proc.stderr.on('data', (chunk) => {
+          const text = chunk.toString('utf-8');
+          stderrText += text;
+          if (stderrText.length > MAX_STDERR_CHARS) {
+            stderrText = stderrText.slice(-MAX_STDERR_CHARS);
+          }
+          stderrBuffer += text;
+          let idx = stderrBuffer.indexOf('\n');
+          while (idx !== -1) {
+            const line = stderrBuffer.slice(0, idx);
+            stderrBuffer = stderrBuffer.slice(idx + 1);
+            handleStderrLine(line);
+            idx = stderrBuffer.indexOf('\n');
+          }
+        });
       }
-      if (ev.kind === 'progress' && ev.message) {
-        emitLog('step', ev.message, ev.detail || null);
-        if (typeof onProgress === 'function') onProgress(ev.message, ev);
-      }
+
+      proc.on('error', (err) => {
+        if (control.proc !== proc) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        emitLog('error', `ไม่สามารถเริ่มโปรเซส agy ได้: ${msg}`);
+        finalize({
+          exitCode: null,
+          signal: null,
+          error: msg,
+          stderr: stderrText.trim(),
+          needsAuth: isAuthRequiredError(msg),
+          needsMcpPermission: isMcpPermissionError(msg),
+        });
+      });
+
+      proc.on('close', (code, signal) => {
+        if (control.proc !== proc) return;
+        if (stdoutBuffer.trim()) {
+          handleLine(stdoutBuffer);
+          stdoutBuffer = '';
+        }
+        if (stderrBuffer.trim()) {
+          handleStderrLine(stderrBuffer);
+          stderrBuffer = '';
+        }
+        const combinedError = [lastErrorFromStream, stderrText.trim()].filter(Boolean).join(' — ');
+        const combinedDiagnostic = [combinedError, lastResultText].filter(Boolean).join(' — ');
+
+        // Backward compatibility: older agy versions that do not support --settings retry once without it
+        if (
+          includeSettings &&
+          !control.cancelled &&
+          !control.timedOut &&
+          code !== 0 &&
+          isUnsupportedSettingsFlagError(combinedError)
+        ) {
+          cleanupTempSettings();
+          emitLog('warn', 'agy CLI รุ่นนี้ยังไม่รองรับ --settings — กำลังลองรันใหม่โดยไม่ส่ง --settings');
+          launchAttempt(false);
+          return;
+        }
+
+        const needsAuth = isAuthRequiredError(combinedDiagnostic);
+        const needsMcpPermission = isMcpPermissionError(combinedDiagnostic);
+        finalize({
+          exitCode: typeof code === 'number' ? code : null,
+          signal: signal || null,
+          error: combinedError,
+          stderr: stderrText.trim(),
+          needsAuth,
+          needsMcpPermission,
+        });
+      });
+
+      return proc;
     };
 
-    const handleStderrLine = (rawLine) => {
-      const clean = String(rawLine || '').trim();
-      if (!clean) return;
-      const isErr = /error|failed|invalid|denied|unauthenticated|authentication required/i.test(clean);
-      emitLog(isErr ? 'error' : 'warn', clean.slice(0, 240));
-    };
-
-    if (proc.stdout) {
-      proc.stdout.on('data', (chunk) => {
-        stdoutBuffer += chunk.toString('utf-8');
-        let idx = stdoutBuffer.indexOf('\n');
-        while (idx !== -1) {
-          const line = stdoutBuffer.slice(0, idx);
-          stdoutBuffer = stdoutBuffer.slice(idx + 1);
-          handleLine(line);
-          idx = stdoutBuffer.indexOf('\n');
-        }
-      });
-    }
-
-    if (proc.stderr) {
-      proc.stderr.on('data', (chunk) => {
-        const text = chunk.toString('utf-8');
-        stderrText += text;
-        if (stderrText.length > MAX_STDERR_CHARS) {
-          stderrText = stderrText.slice(-MAX_STDERR_CHARS);
-        }
-        stderrBuffer += text;
-        let idx = stderrBuffer.indexOf('\n');
-        while (idx !== -1) {
-          const line = stderrBuffer.slice(0, idx);
-          stderrBuffer = stderrBuffer.slice(idx + 1);
-          handleStderrLine(line);
-          idx = stderrBuffer.indexOf('\n');
-        }
-      });
-    }
-
-    proc.on('error', (err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      emitLog('error', `ไม่สามารถเริ่มโปรเซส agy ได้: ${msg}`);
-      finalize({
-        exitCode: null,
-        signal: null,
-        error: msg,
-        stderr: stderrText.trim(),
-        needsAuth: isAuthRequiredError(msg),
-      });
-    });
-
-    proc.on('close', (code, signal) => {
-      if (stdoutBuffer.trim()) {
-        handleLine(stdoutBuffer);
-        stdoutBuffer = '';
-      }
-      if (stderrBuffer.trim()) {
-        handleStderrLine(stderrBuffer);
-        stderrBuffer = '';
-      }
-      const combinedError = [lastErrorFromStream, stderrText.trim()].filter(Boolean).join(' — ');
-      const needsAuth = isAuthRequiredError(combinedError);
-      finalize({
-        exitCode: typeof code === 'number' ? code : null,
-        signal: signal || null,
-        error: combinedError,
-        stderr: stderrText.trim(),
-        needsAuth,
-      });
-    });
+    const initialProc = launchAttempt(true);
 
     return {
-      pid: proc.pid ?? null,
+      pid: initialProc.pid ?? null,
       model: modelArg || 'default',
       cwd,
     };

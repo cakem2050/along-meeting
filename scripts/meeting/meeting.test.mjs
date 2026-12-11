@@ -50,8 +50,11 @@ import {
   revealFolderInOs,
 } from './project-picker.mjs';
 import {
+  buildAgySessionSettings,
   buildAgySetupCommand,
   isAuthRequiredError,
+  isMcpPermissionError,
+  isUnsupportedSettingsFlagError,
   launchAgySetupTerminal,
   parseAgyStreamLine,
   resolveAgyCliModelArg,
@@ -1993,5 +1996,155 @@ test('logical meeting groups: CRUD, reorder, safe delete ungroups meetings, bulk
   } finally {
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('agy-cli-runner passes session-scoped --settings for along-meeting MCP tools, retries legacy CLI without --settings, and detects headless MCP permission denial', async () => {
+  const settings = buildAgySessionSettings();
+  assert.deepEqual(settings.permissions?.allow, [
+    'mcp(along-meeting_meeting/*)',
+    'mcp(meeting/*)',
+  ]);
+  assert.equal(
+    isMcpPermissionError('a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied.'),
+    true
+  );
+  assert.equal(isMcpPermissionError('Network connection reset'), false);
+  assert.equal(isUnsupportedSettingsFlagError('flag provided but not defined: -settings'), true);
+  assert.equal(isUnsupportedSettingsFlagError('unknown flag: --settings'), true);
+  assert.equal(isUnsupportedSettingsFlagError('Authentication required'), false);
+
+  const projectDir = makeTempDir('meeting-agy-mcp-proj-');
+  const dataDir = makeTempDir('meeting-agy-mcp-data-');
+  const binDir = makeTempDir('meeting-agy-mcp-bin-');
+  try {
+    const argsLogFile = path.join(binDir, 'agy-args.txt');
+    const retryLogFile = path.join(binDir, 'agy-retry-count.txt');
+    const fakeAgySettingsCheck = path.join(binDir, 'fake-agy-settings');
+    const fakeAgyMcpDenied = path.join(binDir, 'fake-agy-mcp-denied');
+    const fakeAgyLegacyNoSettings = path.join(binDir, 'fake-agy-legacy');
+
+    fs.writeFileSync(
+      fakeAgySettingsCheck,
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$@" > "${argsLogFile}"`,
+        'echo \'{"type":"init"}\'',
+        'echo \'{"type":"result","text":"ok"}\'',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    // Simulates agy headless soft-deny (exits 0 while reporting mcp permission auto-deny)
+    fs.writeFileSync(
+      fakeAgyMcpDenied,
+      [
+        '#!/bin/sh',
+        'echo \'{"type":"init"}\'',
+        'echo \'Warning: a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied.\' >&2',
+        'echo \'{"type":"result","text":"Could not save summary because MCP permission was auto-denied."}\'',
+        'exit 0',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    // Simulates an older agy CLI that rejects --settings on attempt 1 and succeeds without it on attempt 2
+    fs.writeFileSync(
+      fakeAgyLegacyNoSettings,
+      [
+        '#!/bin/sh',
+        `echo "call:$*" >> "${retryLogFile}"`,
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--settings" ]; then',
+        '    echo "flag provided but not defined: -settings" >&2',
+        '    exit 2',
+        '  fi',
+        'done',
+        'echo \'{"type":"init"}\'',
+        'echo \'{"type":"result","text":"legacy ok"}\'',
+        'exit 0',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'MCP Permission Test',
+      template: 'general_mom',
+    });
+
+    const waitUntil = async (fn, timeoutMs = 4000) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return false;
+    };
+
+    let currentBin = fakeAgySettingsCheck;
+    const svc = new MeetingService(dataDir, {
+      agyDetectFn: () => currentBin,
+    });
+
+    // 1. Dispatches with --settings allowing only along-meeting MCP server (never --dangerously-skip-permissions)
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Summarize meeting',
+    });
+    const wroteArgs = await waitUntil(() => fs.existsSync(argsLogFile));
+    assert.equal(wroteArgs, true);
+    const passedArgs = fs.readFileSync(argsLogFile, 'utf-8');
+    assert.match(passedArgs, /--settings/);
+    assert.match(passedArgs, /mcp\(along-meeting_meeting\/\*\)/);
+    assert.match(passedArgs, /mcp\(meeting\/\*\)/);
+    assert.doesNotMatch(passedArgs, /--dangerously-skip-permissions/);
+    svc.agyRunner.cancelJob(session.id);
+    svc.bgJobs.delete(session.id);
+
+    // 2. When agy soft-denies MCP in headless mode, stops with clear actionable settings.json guidance
+    currentBin = fakeAgyMcpDenied;
+    svc._agyCliCache = undefined;
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Summarize meeting with denied MCP',
+    });
+    let snapDenied = null;
+    const gotDenied = await waitUntil(async () => {
+      snapDenied = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      return snapDenied.structuredContent.backgroundAgentJob?.status === 'stopped';
+    });
+    assert.equal(gotDenied, true);
+    assert.match(snapDenied.structuredContent.backgroundAgentJob.error, /settings\.json/);
+    assert.match(snapDenied.structuredContent.backgroundAgentJob.error, /mcp\(along-meeting_meeting\/\*\)/);
+
+    // 3. When legacy agy CLI rejects --settings, automatically retries once without --settings
+    currentBin = fakeAgyLegacyNoSettings;
+    svc._agyCliCache = undefined;
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Summarize meeting on legacy agy',
+    });
+    const retried = await waitUntil(() => {
+      if (!fs.existsSync(retryLogFile)) return false;
+      const lines = fs.readFileSync(retryLogFile, 'utf-8').trim().split('\n').filter(Boolean);
+      return lines.length >= 2;
+    });
+    assert.equal(retried, true, 'Expected AgyCliRunner to retry once without --settings on legacy CLI');
+    const retryLines = fs.readFileSync(retryLogFile, 'utf-8').trim().split('\n');
+    assert.match(retryLines[0], /--settings/);
+    assert.doesNotMatch(retryLines[1], /--settings/);
+    svc.agyRunner.cancelJob(session.id);
+    svc.bgJobs.delete(session.id);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
   }
 });

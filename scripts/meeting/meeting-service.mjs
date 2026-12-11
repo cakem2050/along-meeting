@@ -184,6 +184,7 @@ export function buildMeetingToolDefinitions() {
                 owner: { type: 'string' },
                 dueDate: { type: 'string' },
                 priority: { type: 'string' },
+                timestamp: { type: 'string' },
               },
               required: ['title'],
             },
@@ -1602,6 +1603,9 @@ export class MeetingService {
             } else if (res.needsAuth) {
               job.error =
                 'Antigravity CLI (agy) ยังไม่ได้ล็อกอิน — กดปุ่ม "ล็อกอิน agy" เพื่อเข้าสู่ระบบครั้งเดียว แล้วลองใหม่';
+            } else if (res.needsMcpPermission) {
+              job.error =
+                'Antigravity CLI (agy) ถูกปฏิเสธสิทธิ์เรียก MCP ในโหมด headless — เพิ่ม "mcp(along-meeting_meeting/*)" ใน permissions.allow ของ ~/.gemini/antigravity-cli/settings.json (หรืออัปเดต agy CLI เป็นรุ่นล่าสุด) แล้วลองใหม่';
             } else if (res.error) {
               const shortErr = String(res.error).replace(/\s+/g, ' ').slice(0, 260);
               job.error = `Antigravity CLI (agy) หยุดทำงานก่อนบันทึกสรุป: ${shortErr}`;
