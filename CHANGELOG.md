@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+- logical meeting groups, pinning, drag-and-drop, bulk organize, filters, timeline view, and resizable sidebar
+
 ## [1.0.0] - 2026-12-11
 
 ### Added
