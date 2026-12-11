@@ -1163,4 +1163,43 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
     });
   });
+
+  it('allows dismissing a stale meeting.lastError banner in SummaryView via updateMeta(clearError: true)', async () => {
+    const base = buildDemoSnapshot('default');
+    const selected = base.selectedMeeting!;
+    const withErrorSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...selected,
+        lastError: 'com.apple.coreaudio.avfaudio: Failed to create tap due to format mismatch',
+      },
+    };
+    const clearedSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...selected,
+        lastError: null,
+      },
+    };
+
+    const bridge = makeMockBridge(withErrorSnap);
+    bridge.updateMeta = vi.fn().mockResolvedValue(clearedSnap);
+
+    render(<App initialSnapshot={withErrorSnap} injectedBridge={bridge} />);
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Failed to create tap due to format mismatch');
+
+    const dismissBtn = screen.getByRole('button', { name: 'ซ่อน' });
+    fireEvent.click(dismissBtn);
+
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: withErrorSnap.projectPath,
+        meetingId: selected.id,
+        clearError: true,
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+  });
 });

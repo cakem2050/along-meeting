@@ -33,6 +33,7 @@ import {
   parseWhisperJsonFile,
 } from './transcribe-manager.mjs';
 import { MeetingService } from './meeting-service.mjs';
+import { formatNativeRecorderError } from './recorder-manager.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1238,6 +1239,98 @@ test('app_meeting_cancel_bg_job stops tracking and calls DeleteConversation when
     assert.equal(offlineCancel.structuredContent.ok, true);
     assert.equal(offlineCancel.structuredContent.cancelled, true);
     assert.equal(offlineCancel.structuredContent.deletedConversation, false);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('formatNativeRecorderError summarizes macOS NSException stack dumps into a concise message', () => {
+  const rawCrash = [
+    "*** Terminating app due to uncaught exception 'com.apple.coreaudio.avfaudio', reason: 'Failed to create tap due to format mismatch <AVAudioFormat 0x7fc205125c60: 1 ch, 48000 Hz, Float32>'",
+    '*** First throw call stack:',
+    '( 0 CoreFoundation 0x00007ff80a0c9 __exceptionPreprocess + 241',
+    '1 libobjc.A.dylib 0x00007ff809b4b032 objc_exception_throw + 62',
+    '5 meeting-audio-capture 0x000000010d99fb23 $s4main19DualChannelRecorderC5startyyYaKFTY0_ + 1091 )',
+    'libc++abi: terminating due to uncaught exception of type NSException',
+  ].join('\n');
+
+  const formatted = formatNativeRecorderError(rawCrash);
+  assert.match(formatted, /com\.apple\.coreaudio\.avfaudio/);
+  assert.match(formatted, /Failed to create tap due to format mismatch/);
+  assert.doesNotMatch(formatted, /First throw call stack/);
+  assert.doesNotMatch(formatted, /0x00007ff8/);
+
+  assert.equal(formatNativeRecorderError('Microphone permission was denied.'), 'Microphone permission was denied.');
+  assert.equal(formatNativeRecorderError('   '), '');
+});
+
+test('lastError is cleared automatically on saveTranscript, saveSummary, importAudio, antigravity_native start, and app_meeting_update_meta clearError', async () => {
+  const projectDir = makeTempDir('meeting-clear-error-proj-');
+  const dataDir = makeTempDir('meeting-clear-error-data-');
+  try {
+    const svc = new MeetingService(dataDir);
+    const wavB64 = makeTinyWavBuffer(200).toString('base64');
+    const created = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      base64Data: wavB64,
+      fileName: 'round-1.wav',
+      title: 'Clear Error Lifecycle Test',
+    });
+    const meetingId = created.structuredContent.selectedMeeting.id;
+
+    // 1. saveTranscript clears stale lastError
+    updateMeetingMeta(projectDir, meetingId, { lastError: 'Old recording crash' });
+    const afterTx = saveTranscript(projectDir, meetingId, {
+      engine: 'antigravity_native',
+      segments: [{ startSec: 0, endSec: 2, speakerKey: 'Me', text: 'Hello' }],
+    });
+    assert.equal(afterTx.lastError, null);
+
+    // 2. saveSummary clears stale lastError
+    updateMeetingMeta(projectDir, meetingId, { lastError: 'Old recording crash' });
+    const afterSum = saveSummary(projectDir, meetingId, {
+      template: 'general_mom',
+      markdown: '# Summary\nDone.',
+    });
+    assert.equal(afterSum.lastError, null);
+
+    // 3. importAudioFile (append round) clears stale lastError
+    updateMeetingMeta(projectDir, meetingId, { lastError: 'Old recording crash' });
+    const afterImport = await svc.handleToolCall('app_meeting_import_audio', {
+      projectPath: projectDir,
+      meetingId,
+      base64Data: wavB64,
+      fileName: 'round-2.wav',
+    });
+    assert.equal(afterImport.structuredContent.selectedMeeting.lastError, null);
+
+    // 4. antigravity_native startTranscription clears stale lastError
+    updateMeetingMeta(projectDir, meetingId, { lastError: 'Old recording crash' });
+    const afterNativeStart = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId,
+      engine: 'antigravity_native',
+    });
+    assert.equal(afterNativeStart.structuredContent.selectedMeeting.lastError, null);
+
+    // 5. app_meeting_update_meta({ clearError: true }) clears both meeting.lastError and errored transcriptionJob
+    updateMeetingMeta(projectDir, meetingId, { lastError: 'Stale error to dismiss' });
+    svc.transcriber.jobs.set(meetingId, {
+      meetingId,
+      engine: 'local_whisper',
+      status: 'error',
+      percent: 0,
+      message: 'Failed',
+      error: 'Whisper failed',
+    });
+    const afterDismiss = await svc.handleToolCall('app_meeting_update_meta', {
+      projectPath: projectDir,
+      meetingId,
+      clearError: true,
+    });
+    assert.equal(afterDismiss.structuredContent.selectedMeeting.lastError, null);
+    assert.equal(afterDismiss.structuredContent.transcriptionJob, null);
   } finally {
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

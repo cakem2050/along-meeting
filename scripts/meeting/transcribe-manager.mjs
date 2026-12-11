@@ -508,6 +508,9 @@ export class TranscribeManager {
       : (meeting.chunks || []);
 
     if (chosenEngine === 'antigravity_native') {
+      if (meeting.lastError) {
+        updateMeetingMeta(projectPath, meetingId, { lastError: null });
+      }
       const prompt = buildAgentSummaryPrompt({
         meeting,
         templateId: template || meeting.template,

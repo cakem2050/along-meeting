@@ -1437,6 +1437,15 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                     onStartTranscription={(m, force) => void handleStartTranscription(m, force)}
                     onCancelTranscription={(m) => void handleCancelTranscription(m)}
                     onBuildPrompt={(m, action, label) => void handleBuildPrompt(m, action, label)}
+                    onDismissError={() =>
+                      void runAction('dismiss_error', () =>
+                        bridge.updateMeta({
+                          projectPath: snapshot?.projectPath,
+                          meetingId: selected.id,
+                          clearError: true,
+                        })
+                      )
+                    }
                     onDismissBgJob={() => {
                       const targetId = effectiveBgAgentJob?.meetingId;
                       setBgAgentJob(null);

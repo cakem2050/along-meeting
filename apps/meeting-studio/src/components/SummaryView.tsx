@@ -54,6 +54,7 @@ export interface SummaryViewProps {
     label: string
   ) => void;
   onDismissBgJob: () => void;
+  onDismissError?: () => void;
   onCancelBgJob?: () => void;
   onRetryInBackground?: () => void;
   onJumpToTimestamp: (seconds: number) => void;
@@ -121,6 +122,7 @@ export function SummaryView({
   onCancelTranscription,
   onBuildPrompt,
   onDismissBgJob,
+  onDismissError,
   onCancelBgJob,
   onRetryInBackground,
   onJumpToTimestamp,
@@ -310,7 +312,17 @@ export function SummaryView({
       {inlineError && (
         <div className="ms-summary-error" role="alert">
           <AlertIcon size={14} />
-          <span>{inlineError}</span>
+          <span className="ms-summary-error-text">{inlineError}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              className="ms-link-btn ms-summary-error-dismiss"
+              disabled={busyAction === 'dismiss_error'}
+              onClick={onDismissError}
+            >
+              ซ่อน
+            </button>
+          )}
         </div>
       )}
 

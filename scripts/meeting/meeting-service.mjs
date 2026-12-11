@@ -319,6 +319,7 @@ export function buildMeetingToolDefinitions() {
           template: { type: 'string' },
           language: { type: 'string' },
           speakers: { type: 'object', additionalProperties: { type: 'string' } },
+          clearError: { type: 'boolean', description: 'Clear stale meeting.lastError and errored transcription job notice.' },
         },
         required: ['meetingId'],
       },
@@ -1027,6 +1028,13 @@ export class MeetingService {
       if (typeof toolArgs.template === 'string') patch.template = toolArgs.template;
       if (typeof toolArgs.language === 'string') patch.language = toolArgs.language;
       if (toolArgs.speakers && typeof toolArgs.speakers === 'object') patch.speakers = toolArgs.speakers;
+      if (toolArgs.clearError === true || toolArgs.lastError === null) {
+        patch.lastError = null;
+        const job = this.transcriber.getJob(toolArgs.meetingId);
+        if (job && job.status === 'error') {
+          this.transcriber.jobs.delete(toolArgs.meetingId);
+        }
+      }
       updateMeetingMeta(projectPath, toolArgs.meetingId, patch);
       if (patch.title) {
         this.recorder.updateActiveTitle(toolArgs.meetingId, patch.title);

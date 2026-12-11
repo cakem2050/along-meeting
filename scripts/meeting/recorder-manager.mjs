@@ -135,6 +135,32 @@ export function convertToWhisperWav(inputPath, outputWavPath) {
 const ENV_CACHE_TTL_MS = 60_000;
 const PENDING_CONTROL_TTL_MS = 2_000;
 
+export function formatNativeRecorderError(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+
+  // Summarize macOS ObjC/Swift NSException crash dumps instead of saving full hex stack traces
+  const nsExcMatch = text.match(
+    /Terminating app due to uncaught exception\s+'([^']+)'(?:,\s*reason:\s*'([\s\S]*?)')?(?:\s*\*\*\*|\s*$)/i
+  );
+  if (nsExcMatch) {
+    const excName = nsExcMatch[1].trim();
+    const rawReason = (nsExcMatch[2] || '').replace(/\s+/g, ' ').trim();
+    const cleanReason = rawReason.replace(/\s*<AVAudioFormat\s+0x[0-9a-f]+:\s*([^>]+)>/gi, ' ($1)');
+    return cleanReason ? `${excName}: ${cleanReason}` : excName;
+  }
+
+  // Strip raw call stack block if present on other native crashes
+  const beforeStack = text.split(/\*\*\*\s*First throw call stack:/i)[0].trim();
+  const compact = beforeStack
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(' — ');
+  return compact.length > 320 ? `${compact.slice(0, 317)}...` : compact;
+}
+
 export class RecorderManager {
   constructor(pluginDataDir) {
     this.pluginDataDir = pluginDataDir;
@@ -369,6 +395,7 @@ export class RecorderManager {
     updateMeetingMeta(projectPath, session.id, {
       status: 'recording',
       sessions: [...baseSessions, activeSessionRecord],
+      lastError: null,
     });
 
     const canMuteMic = source === 'both' || source === 'mic';
@@ -549,6 +576,7 @@ export class RecorderManager {
               sessions: baseSessions,
               chunks: baseChunks,
               durationSec: Math.round(baseDurationSec * 10) / 10,
+              lastError: null,
             });
           } else {
             const nextStatus =
@@ -561,6 +589,7 @@ export class RecorderManager {
               buildMergedPatch(finalChunks, state.elapsedSec, {
                 status: nextStatus,
                 audioUpdatedAt: new Date().toISOString(),
+                lastError: null,
               })
             );
           }
@@ -582,10 +611,12 @@ export class RecorderManager {
     });
 
     proc.on('close', (code) => {
+      const formattedStderr = formatNativeRecorderError(stderrText);
+      const exitError = state.lastError || (code !== 0 ? formattedStderr : null);
       if (!settled) {
         settled = true;
         readyReject(
-          new Error(state.lastError || stderrText.trim() || `Audio recorder exited prematurely (code ${code})`)
+          new Error(state.lastError || formattedStderr || `Audio recorder exited prematurely (code ${code})`)
         );
       }
       if (state.state !== 'stopped') {
@@ -596,7 +627,7 @@ export class RecorderManager {
               sessions: baseSessions,
               chunks: baseChunks,
               durationSec: Math.round(baseDurationSec * 10) / 10,
-              lastError: state.lastError || (code !== 0 ? stderrText.trim() : null),
+              lastError: exitError,
             });
           } else {
             const nextStatus =
@@ -611,7 +642,7 @@ export class RecorderManager {
               buildMergedPatch(state.chunks, state.elapsedSec, {
                 status: nextStatus,
                 audioUpdatedAt: state.chunks.length > 0 ? new Date().toISOString() : undefined,
-                lastError: state.lastError || (code !== 0 ? stderrText.trim() : null),
+                lastError: exitError,
               })
             );
           }
@@ -880,6 +911,7 @@ export class RecorderManager {
       sessions: mergedSessions,
       chunks: [...baseChunks, chunk],
       audioUpdatedAt: nowIso,
+      lastError: null,
     });
 
     return updated;

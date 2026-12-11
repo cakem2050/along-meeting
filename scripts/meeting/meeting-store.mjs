@@ -665,6 +665,7 @@ export function saveTranscript(
     language: language || current.language,
     transcribedChunkIndices: finalTranscribedChunkIndices,
     transcriptUpdatedAt: nowIso,
+    lastError: null,
     updatedAt: nowIso,
   };
 
@@ -721,6 +722,7 @@ export function saveSummary(
     actionItems: Array.isArray(actionItems) ? actionItems : current.actionItems || [],
     decisions: Array.isArray(decisions) ? decisions : current.decisions || [],
     summaryUpdatedAt: nowIso,
+    lastError: null,
     updatedAt: nowIso,
   };
   writeJsonAtomic(metaPath, next);

@@ -105,6 +105,7 @@ export interface MeetingBridge {
     template?: string;
     language?: string;
     speakers?: Record<string, string>;
+    clearError?: boolean;
   }): Promise<MeetingSnapshot>;
   startTranscription(params: {
     projectPath?: string;
