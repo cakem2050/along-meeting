@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-11
+
+### Fixed
+
+- allow along-meeting MCP tools via session --settings for headless agy CLI and detect MCP permission denials
+- deduplicate PDF summary sections in-place, preserve action item timestamps, and polish Thai wrapping
+
 ## [1.1.2] - 2026-12-11
 
 ### Fixed
