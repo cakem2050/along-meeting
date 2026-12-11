@@ -51,6 +51,7 @@ import {
 import {
   buildAgySetupCommand,
   isAuthRequiredError,
+  launchAgySetupTerminal,
   parseAgyStreamLine,
   resolveAgyCliModelArg,
 } from './agy-cli-runner.mjs';
@@ -1754,6 +1755,64 @@ test('Windows parity: recorder path, whisper isolation, ffprobe duration, image 
       },
     });
     assert.equal(revealFile.ok, true);
+
+    // 6. launchAgySetupTerminal on win32 uses PowerShell Start-Process + UTF-16LE -EncodedCommand (never cmd.exe /c start with raw quotes/&/|)
+    const calls = [];
+    const winInstallRes = await launchAgySetupTerminal(
+      { binaryPath: null, mode: 'auto' },
+      {
+        platform: 'win32',
+        execFileFn: async (cmd, args, opts) => {
+          calls.push({ cmd, args, opts });
+          return { ok: true, stdout: '', stderr: '', exitCode: 0, errCode: null };
+        },
+      }
+    );
+    assert.equal(winInstallRes.ok, true);
+    assert.equal(winInstallRes.launched, true);
+    assert.equal(winInstallRes.mode, 'install_and_login');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cmd, 'powershell.exe');
+    assert.equal(calls[0].opts.windowsHide, true);
+    const launchCmdIdx = calls[0].args.indexOf('-Command');
+    assert.ok(launchCmdIdx >= 0, 'expected -Command argument for launcher powershell.exe');
+    const launchScript = calls[0].args[launchCmdIdx + 1];
+    assert.ok(
+      !launchScript.includes('"'),
+      'launcher command must not embed double quotes that break Windows command-line parsing'
+    );
+    const b64Match = launchScript.match(/-EncodedCommand'\s*,\s*'([A-Za-z0-9+/=]+)'/);
+    assert.ok(b64Match, `expected Start-Process -EncodedCommand base64 payload, got: ${launchScript}`);
+    const decodedInstall = Buffer.from(b64Match[1], 'base64').toString('utf16le');
+    assert.equal(decodedInstall, winInstallRes.command);
+    assert.match(decodedInstall, /irm https:\/\/antigravity\.google\/cli\/install\.ps1 \| iex/);
+    assert.match(decodedInstall, /GetEnvironmentVariable\('Path'\s*,\s*'User'\)/);
+    assert.match(decodedInstall, /agy login/);
+
+    // Login mode with spaces and single quote in Windows binary path
+    const winLoginCalls = [];
+    const winLoginRes = await launchAgySetupTerminal(
+      { binaryPath: "C:\\Users\\O'Brien Name\\.local\\bin\\agy.exe", mode: 'login' },
+      {
+        platform: 'win32',
+        execFileFn: async (cmd, args, opts) => {
+          winLoginCalls.push({ cmd, args, opts });
+          return { ok: true, stdout: '', stderr: '', exitCode: 0, errCode: null };
+        },
+      }
+    );
+    assert.equal(winLoginRes.ok, true);
+    assert.equal(winLoginRes.mode, 'login');
+    assert.equal(winLoginCalls[0].cmd, 'powershell.exe');
+    const loginLaunchScript = winLoginCalls[0].args[winLoginCalls[0].args.indexOf('-Command') + 1];
+    const loginB64Match = loginLaunchScript.match(/-EncodedCommand'\s*,\s*'([A-Za-z0-9+/=]+)'/);
+    assert.ok(loginB64Match);
+    const decodedLogin = Buffer.from(loginB64Match[1], 'base64').toString('utf16le');
+    assert.equal(decodedLogin, winLoginRes.command);
+    assert.ok(
+      decodedLogin.includes("& 'C:\\Users\\O''Brien Name\\.local\\bin\\agy.exe' login"),
+      `expected single-quoted PowerShell binary invocation, got: ${decodedLogin}`
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

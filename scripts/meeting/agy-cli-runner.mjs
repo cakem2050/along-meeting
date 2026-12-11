@@ -321,21 +321,30 @@ function shellQuoteSingle(val) {
   return `'${String(val || '').replace(/'/g, `'\\''`)}'`;
 }
 
+function psQuoteSingle(val) {
+  return `'${String(val || '').replace(/'/g, "''")}'`;
+}
+
 export function buildAgySetupCommand({ binaryPath = null, mode = 'auto', platform = process.platform } = {}) {
   const effectiveMode =
     mode === 'login' || (mode === 'auto' && Boolean(binaryPath)) ? 'login' : 'install_and_login';
 
   if (platform === 'win32') {
     if (effectiveMode === 'login') {
-      const bin = binaryPath ? `& "${binaryPath.replace(/"/g, '`"')}"` : 'agy';
+      const bin = binaryPath ? `& ${psQuoteSingle(binaryPath)}` : 'agy';
       return {
         mode: 'login',
-        command: `Write-Host "=== Along Meeting: Login Antigravity CLI (agy) ==="; ${bin} login`,
+        command: `Write-Host '=== Along Meeting: Login Antigravity CLI (agy) ==='; ${bin} login`,
       };
     }
     return {
       mode: 'install_and_login',
-      command: `Write-Host "=== Along Meeting: Install & Login Antigravity CLI (agy) ==="; ${AGY_INSTALL_WIN_CMD}; agy login`,
+      command: [
+        `Write-Host '=== Along Meeting: Install & Login Antigravity CLI (agy) ==='`,
+        AGY_INSTALL_WIN_CMD,
+        `$env:Path = (@([Environment]::GetEnvironmentVariable('Path','User'), [Environment]::GetEnvironmentVariable('Path','Machine'), $env:Path) | Where-Object { $_ }) -join ';'`,
+        'agy login',
+      ].join('; '),
     };
   }
 
@@ -411,10 +420,16 @@ export async function launchAgySetupTerminal(
   }
 
   if (platform === 'win32') {
+    const encodedCommand = Buffer.from(command, 'utf16le').toString('base64');
     const res = await execFn(
-      'cmd.exe',
-      ['/c', 'start', 'powershell.exe', '-NoExit', '-Command', command],
-      { timeout: 15_000, encoding: 'utf-8' }
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Start-Process -FilePath 'powershell.exe' -WindowStyle Normal -ArgumentList '-NoExit','-EncodedCommand','${encodedCommand}'`,
+      ],
+      { timeout: 15_000, encoding: 'utf-8', windowsHide: true }
     );
     if (res.ok) {
       return {
@@ -428,12 +443,15 @@ export async function launchAgySetupTerminal(
             : 'เปิด PowerShell เพื่อติดตั้งและล็อกอิน agy CLI แล้ว',
       };
     }
+    const errDetail = res.stderr.trim();
     return {
       ok: false,
       launched: false,
       mode: resolvedMode,
       command,
-      message: `ไม่สามารถเปิด PowerShell อัตโนมัติได้ — กรุณาคัดลอกคำสั่งไปรันเอง`,
+      message: errDetail
+        ? `ไม่สามารถเปิด PowerShell อัตโนมัติได้ (${errDetail}) — กรุณาคัดลอกคำสั่งไปรันเอง`
+        : 'ไม่สามารถเปิด PowerShell อัตโนมัติได้ — กรุณาคัดลอกคำสั่งไปรันเอง',
     };
   }
 
