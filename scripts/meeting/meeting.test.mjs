@@ -7,6 +7,9 @@ import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  detectWhisperBinary,
+  getNativeRecorderPath,
+  isLiveRecordingSupportedPlatform,
   loadMeetingConfig,
   redactMeetingConfigForUi,
   saveMeetingConfig,
@@ -33,7 +36,18 @@ import {
   parseWhisperJsonFile,
 } from './transcribe-manager.mjs';
 import { MeetingService } from './meeting-service.mjs';
-import { formatNativeRecorderError } from './recorder-manager.mjs';
+import { formatNativeRecorderError, probeAudioDurationSec } from './recorder-manager.mjs';
+import {
+  pickImageFileNative,
+  revealFileInOs,
+  revealFolderInOs,
+} from './project-picker.mjs';
+import {
+  buildAgySetupCommand,
+  isAuthRequiredError,
+  parseAgyStreamLine,
+  resolveAgyCliModelArg,
+} from './agy-cli-runner.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -895,6 +909,7 @@ test('ConversationService background dispatch, antigravityModel config, and GetC
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
         ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
       },
+      agyDetectFn: () => null,
       fetchImpl: mockFetch,
     });
 
@@ -1194,6 +1209,7 @@ test('app_meeting_cancel_bg_job stops tracking and calls DeleteConversation when
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
         ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
       },
+      agyDetectFn: () => null,
       fetchImpl: mockFetch,
     });
     const session = createMeetingSession({
@@ -1333,6 +1349,407 @@ test('lastError is cleared automatically on saveTranscript, saveSummary, importA
     assert.equal(afterDismiss.structuredContent.transcriptionJob, null);
   } finally {
     fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('agy-cli-runner parses NDJSON stream progress, detects auth errors, and builds setup commands', () => {
+  assert.equal(parseAgyStreamLine('not json'), null);
+  assert.equal(
+    parseAgyStreamLine(JSON.stringify({ type: 'init' }))?.message,
+    'กำลังเชื่อมต่อ Antigravity CLI (agy)...'
+  );
+  assert.equal(
+    parseAgyStreamLine(
+      JSON.stringify({
+        type: 'step_update',
+        toolName: 'read_file',
+        args: { Path: '/proj/docs/meetings/m1/audio/chunk-002-mix.m4a' },
+      })
+    )?.message,
+    'กำลังฟังไฟล์เสียง Chunk #2...'
+  );
+  assert.equal(
+    parseAgyStreamLine(
+      JSON.stringify({
+        type: 'tool_use',
+        name: 'meeting_save_transcript',
+      })
+    )?.message,
+    'กำลังบันทึกบทสนทนา (transcript.md)...'
+  );
+  assert.equal(
+    parseAgyStreamLine(
+      JSON.stringify({
+        type: 'tool_use',
+        name: 'meeting_save_summary',
+      })
+    )?.message,
+    'กำลังบันทึกสรุปประชุมและสร้างรายงาน PDF...'
+  );
+
+  assert.equal(isAuthRequiredError('Error: Authentication required. Please run `agy` to login.'), true);
+  assert.equal(isAuthRequiredError('Network timeout while connecting'), false);
+
+  const installCmd = buildAgySetupCommand({ binaryPath: null, platform: 'darwin' });
+  assert.equal(installCmd.mode, 'install_and_login');
+  assert.match(installCmd.command, /antigravity\.google\/cli\/install\.sh/);
+  assert.match(installCmd.command, /agy login/);
+
+  const loginCmd = buildAgySetupCommand({ binaryPath: '/Users/me/.local/bin/agy', platform: 'darwin' });
+  assert.equal(loginCmd.mode, 'login');
+  assert.match(loginCmd.command, /\/Users\/me\/\.local\/bin\/agy' login/);
+
+  assert.equal(resolveAgyCliModelArg(''), null);
+  assert.equal(resolveAgyCliModelArg('pro'), null);
+  assert.equal(resolveAgyCliModelArg('flash'), null);
+  assert.equal(resolveAgyCliModelArg('flash_lite'), null);
+  assert.equal(resolveAgyCliModelArg('Gemini 4 Neon (High)'), 'Gemini 4 Neon (High)');
+});
+
+test('loadMeetingConfig migrates legacy v1 config defaultEngine from local_whisper to antigravity_native while preserving explicit v2 local_whisper', () => {
+  const dataDir = makeTempDir('meeting-cfg-migrate-');
+  try {
+    const cfgPath = path.join(dataDir, 'meeting-config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ defaultEngine: 'local_whisper', defaultLanguage: 'th' }, null, 2)
+    );
+    const migrated = loadMeetingConfig(dataDir);
+    assert.equal(migrated.defaultEngine, 'antigravity_native');
+    assert.equal(migrated.configVersion, 2);
+
+    // Explicitly saving local_whisper under v2 is preserved
+    saveMeetingConfig(dataDir, { defaultEngine: 'local_whisper' });
+    const explicit = loadMeetingConfig(dataDir);
+    assert.equal(explicit.defaultEngine, 'local_whisper');
+    assert.equal(explicit.configVersion, 2);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('MeetingService dispatches via agy CLI (primary), streams live progress, supports cancel, detects auth error, and handles app_meeting_setup_agy', async () => {
+  const projectDir = makeTempDir('meeting-agy-proj-');
+  const dataDir = makeTempDir('meeting-agy-data-');
+  const binDir = makeTempDir('meeting-agy-bin-');
+  try {
+    const argsLogFile = path.join(binDir, 'agy-args.txt');
+    const pidFile = path.join(binDir, 'agy.pid');
+    const fakeAgyOk = path.join(binDir, 'fake-agy-ok');
+    const fakeAgyAuthErr = path.join(binDir, 'fake-agy-auth');
+    const fakeAgyHang = path.join(binDir, 'fake-agy-hang');
+
+    fs.writeFileSync(
+      fakeAgyOk,
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$@" > "${argsLogFile}"`,
+        'echo \'{"type":"init"}\'',
+        'echo \'{"type":"step_update","toolName":"read_file","args":{"Path":"chunk-001-mix.m4a"}}\'',
+        'sleep 0.2',
+        'echo \'{"type":"step_update","toolName":"meeting_save_summary"}\'',
+        'sleep 0.2',
+        'echo \'{"type":"result","text":"done"}\'',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      fakeAgyAuthErr,
+      [
+        '#!/bin/sh',
+        'echo "Authentication required. Please run agy to sign in." >&2',
+        'exit 1',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      fakeAgyHang,
+      [
+        '#!/bin/sh',
+        `echo $$ > "${pidFile}"`,
+        'echo \'{"type":"init"}\'',
+        'exec sleep 30',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Agy CLI Native Test',
+      template: 'general_mom',
+      source: 'both',
+      language: 'th',
+    });
+
+    // 1. Primary priority: uses agy CLI even if ConversationService env is set
+    let currentBinary = fakeAgyOk;
+    const setupCalls = [];
+    const svc = new MeetingService(dataDir, {
+      conversationEnv: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387',
+        ANTIGRAVITY_CSRF_TOKEN: 'ignored-because-agy-is-primary',
+      },
+      agyDetectFn: () => currentBinary,
+      agySetupFn: async (opts) => {
+        setupCalls.push(opts);
+        return {
+          ok: true,
+          launched: true,
+          mode: opts.binaryPath ? 'login' : 'install_and_login',
+          command: 'agy',
+          message: 'Launched Terminal',
+        };
+      },
+    });
+
+    await svc.handleToolCall('app_meeting_update_config', { antigravityModel: 'flash' });
+
+    const snapReady = svc.buildSnapshot({ projectPath: projectDir, meetingId: session.id });
+    assert.equal(snapReady.environment.agyCliReady, true);
+    assert.equal(snapReady.environment.agyCliPath, fakeAgyOk);
+
+    const dispatched = await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Analyze audio via agy',
+      label: 'วิเคราะห์และสรุป',
+    });
+    assert.equal(dispatched.structuredContent.ok, true);
+    assert.equal(dispatched.structuredContent.runner, 'agy_cli');
+
+    // Wait for fake agy script to spawn and emit NDJSON progress
+    const waitUntil = async (fn, timeoutMs = 4000) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return false;
+    };
+
+    let snapWithProgress = null;
+    const gotProgress = await waitUntil(async () => {
+      const s = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      snapWithProgress = s;
+      return Boolean(
+        fs.existsSync(argsLogFile) &&
+          /Chunk #1|บันทึกสรุป/.test(s.structuredContent.backgroundAgentJob?.progressMessage || '')
+      );
+    });
+    assert.equal(gotProgress, true, 'Expected fake agy script to write args and stream NDJSON progress');
+    const midLogs = snapWithProgress.structuredContent.backgroundAgentJob.logs || [];
+    assert.ok(midLogs.length >= 2, 'Expected structured progress logs on backgroundAgentJob');
+    assert.ok(
+      midLogs.some((entry) => /Chunk #1/.test(entry.message)),
+      'Expected Chunk #1 step in backgroundAgentJob.logs'
+    );
+
+    // Save summary so agy exit sees updated summaryUpdatedAt and clears job cleanly
+    saveSummary(projectDir, session.id, {
+      template: 'general_mom',
+      markdown: '# สรุป\nเรียบร้อย',
+    });
+    const clearedOnDone = await waitUntil(async () => {
+      const s = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      return s.structuredContent.backgroundAgentJob === null;
+    });
+    assert.equal(clearedOnDone, true, 'Expected backgroundAgentJob to clear once summary updates');
+
+    const passedArgs = fs.readFileSync(argsLogFile, 'utf-8');
+    assert.match(passedArgs, /--mode/);
+    assert.match(passedArgs, /auto/);
+    assert.match(passedArgs, /stream-json/);
+    assert.doesNotMatch(passedArgs, /--model/, 'agy CLI should omit --model when using ConversationService tier aliases like flash/pro');
+
+    // Verify explicit agyCliModel is forwarded as --model
+    await svc.handleToolCall('app_meeting_update_config', { agyCliModel: 'Gemini 4 Neon (High)' });
+    fs.rmSync(argsLogFile, { force: true });
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Custom model run',
+    });
+    const gotCustomArgs = await waitUntil(() => fs.existsSync(argsLogFile));
+    assert.equal(gotCustomArgs, true);
+    const customArgs = fs.readFileSync(argsLogFile, 'utf-8');
+    assert.match(customArgs, /--model/);
+    assert.match(customArgs, /Gemini 4 Neon \(High\)/);
+    svc.agyRunner.cancelJob(session.id);
+    svc.bgJobs.delete(session.id);
+
+    // 2. Auth-required error sets needsAuth: true
+    currentBinary = fakeAgyAuthErr;
+    svc._agyCliCache = undefined;
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Retry auth test',
+    });
+    let snapAuthErr = null;
+    const gotAuthErr = await waitUntil(async () => {
+      snapAuthErr = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      return snapAuthErr.structuredContent.backgroundAgentJob?.status === 'stopped';
+    });
+    assert.equal(gotAuthErr, true, 'Expected auth-error agy job to transition to stopped');
+    assert.equal(snapAuthErr.structuredContent.backgroundAgentJob.status, 'stopped');
+    assert.equal(snapAuthErr.structuredContent.backgroundAgentJob.needsAuth, true);
+    assert.match(snapAuthErr.structuredContent.backgroundAgentJob.error, /ยังไม่ได้ล็อกอิน/);
+    assert.ok(
+      (snapAuthErr.structuredContent.backgroundAgentJob.logs || []).some(
+        (entry) => entry.level === 'error' && /Authentication required|ยังไม่ได้ล็อกอิน/.test(entry.message)
+      ),
+      'Expected error logs preserved when agy job stops with auth error'
+    );
+
+    // 3. Cancel kills running agy CLI process cleanly
+    currentBinary = fakeAgyHang;
+    svc._agyCliCache = undefined;
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Long running job',
+    });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const spawnedPid = Number(fs.readFileSync(pidFile, 'utf-8').trim());
+    assert.ok(Number.isFinite(spawnedPid) && spawnedPid > 0);
+
+    const cancelRes = await svc.handleToolCall('app_meeting_cancel_bg_job', {
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(cancelRes.structuredContent.ok, true);
+    assert.equal(cancelRes.structuredContent.killedProcess, true);
+    assert.equal(cancelRes.structuredContent.snapshot.backgroundAgentJob, null);
+
+    await new Promise((r) => setTimeout(r, 250));
+    let alive = false;
+    try {
+      process.kill(spawnedPid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, 'Expected agy child process to be terminated');
+
+    // 4. app_meeting_setup_agy supports login and check
+    const setupRes = await svc.handleToolCall('app_meeting_setup_agy', {
+      action: 'login',
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(setupRes.structuredContent.ok, true);
+    assert.equal(setupRes.structuredContent.launched, true);
+    assert.equal(setupRes.structuredContent.mode, 'login');
+    assert.equal(setupCalls.length, 1);
+
+    const checkRes = await svc.handleToolCall('app_meeting_setup_agy', {
+      action: 'check',
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(checkRes.structuredContent.agyCliReady, true);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('Windows parity: recorder path, whisper isolation, ffprobe duration, image picker, and explorer exit code 1', async () => {
+  const tmpDir = makeTempDir('along-meeting-win-');
+  const dataDir = makeTempDir('along-meeting-win-data-');
+  try {
+    // 1. Live recording platform & binary resolution
+    assert.equal(isLiveRecordingSupportedPlatform('darwin'), true);
+    assert.equal(isLiveRecordingSupportedPlatform('win32'), true);
+    assert.equal(isLiveRecordingSupportedPlatform('linux'), false);
+
+    const winBinPath = getNativeRecorderPath('win32');
+    assert.ok(winBinPath.endsWith('meeting-audio-capture-win-x64.exe'));
+    assert.equal(fs.existsSync(winBinPath), true, 'Expected prebuilt meeting-audio-capture-win-x64.exe to exist');
+
+    // 2. detectWhisperBinary on win32 must NOT return the bundled macOS Mach-O whisper-cli
+    const fakeWinBinDir = path.join(dataDir, 'bin');
+    fs.mkdirSync(fakeWinBinDir, { recursive: true });
+    const detectedEmpty = detectWhisperBinary('', dataDir, 'win32');
+    if (detectedEmpty) {
+      assert.ok(
+        !detectedEmpty.endsWith(path.join('scripts', 'meeting', 'bin', 'whisper-cli')),
+        'win32 must never pick the macOS bundled whisper-cli'
+      );
+    }
+    const fakeWinWhisper = path.join(fakeWinBinDir, 'whisper-cli.exe');
+    fs.writeFileSync(fakeWinWhisper, 'stub-win-whisper');
+    assert.equal(detectWhisperBinary('', dataDir, 'win32'), fakeWinWhisper);
+
+    // 3. probeAudioDurationSec falls back to ffprobe for non-WAV files on Windows
+    const fakeM4a = path.join(tmpDir, 'meeting.m4a');
+    fs.writeFileSync(fakeM4a, 'not-a-wav');
+    const probed = probeAudioDurationSec(fakeM4a, {
+      platform: 'win32',
+      ffprobePath: 'C:\\ffmpeg\\bin\\ffprobe.exe',
+      spawnSyncFn: (cmd, args) => {
+        assert.equal(cmd, 'C:\\ffmpeg\\bin\\ffprobe.exe');
+        assert.ok(args.includes('format=duration'));
+        return { status: 0, stdout: '123.456\n', stderr: '' };
+      },
+    });
+    assert.equal(probed, 123.5);
+
+    // 4. pickImageFileNative on win32 invokes PowerShell OpenFileDialog
+    const fakeLogo = path.join(tmpDir, 'logo.png');
+    fs.writeFileSync(fakeLogo, 'png');
+    const picked = await pickImageFileNative(
+      { defaultPath: tmpDir, prompt: 'Select Logo' },
+      {
+        platform: 'win32',
+        execFileFn: async (cmd, args, opts) => {
+          assert.equal(cmd, 'powershell.exe');
+          assert.ok(args.join(' ').includes('OpenFileDialog'));
+          assert.equal(opts.windowsHide, true);
+          return { ok: true, stdout: `${fakeLogo}\r\n`, stderr: '', exitCode: 0, errCode: null, killed: false };
+        },
+      }
+    );
+    assert.equal(picked.status, 'picked');
+    assert.equal(picked.path, path.resolve(fakeLogo));
+
+    // 5. revealFolderInOs / revealFileInOs treat explorer.exe exitCode 1 with empty stderr as success
+    const revealDir = await revealFolderInOs(tmpDir, {
+      platform: 'win32',
+      execFileFn: async (cmd) => {
+        assert.equal(cmd, 'explorer.exe');
+        return { ok: false, stdout: '', stderr: '', exitCode: 1, errCode: null, killed: false };
+      },
+    });
+    assert.equal(revealDir.ok, true);
+
+    const revealFile = await revealFileInOs(fakeLogo, {
+      platform: 'win32',
+      execFileFn: async (cmd, args) => {
+        assert.equal(cmd, 'explorer.exe');
+        assert.ok(args[0].startsWith('/select,'));
+        return { ok: false, stdout: '', stderr: '', exitCode: 1, errCode: null, killed: false };
+      },
+    });
+    assert.equal(revealFile.ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

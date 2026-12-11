@@ -10,6 +10,7 @@ import {
   PickFolderResultSchema,
   PickLogoResultSchema,
   RevealFolderResultSchema,
+  SetupAgyResultSchema,
   type AudioPlayback,
   type BrowseDirsResult,
   type BuiltPrompt,
@@ -20,6 +21,7 @@ import {
   type PickFolderResult,
   type PickLogoResult,
   type RevealFolderResult,
+  type SetupAgyResult,
 } from '../schema/meeting-schema';
 
 export interface HostAppLike {
@@ -159,7 +161,13 @@ export interface MeetingBridge {
     label?: string;
     baselineSummaryUpdatedAt?: string | null;
     model?: string;
+    runner?: 'auto' | 'agy_cli' | 'conversation_service';
   }): Promise<DispatchBackgroundResult>;
+  setupAgy?(params?: {
+    action?: 'auto' | 'install_and_login' | 'login' | 'check';
+    projectPath?: string;
+    meetingId?: string;
+  }): Promise<SetupAgyResult>;
   dismissBackgroundJob?(params: {
     projectPath?: string;
     meetingId: string;
@@ -237,6 +245,8 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
         params,
         DispatchBackgroundResultSchema
       ),
+    setupAgy: (params = {}) =>
+      callTypedTool(requireApp(), 'app_meeting_setup_agy', params, SetupAgyResultSchema),
     dismissBackgroundJob: (params) =>
       callTypedTool(requireApp(), 'app_meeting_dismiss_bg_job', params, MeetingSnapshotSchema),
     cancelBackgroundJob: (params) =>

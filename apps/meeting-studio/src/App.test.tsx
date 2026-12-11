@@ -264,6 +264,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
 
     const pendingSnap: MeetingSnapshot = {
       ...base,
+      config: { ...base.config, defaultEngine: 'local_whisper' },
       meetings: [multiMeeting, ...base.meetings.slice(1)],
       selectedMeeting: multiMeeting,
     };
@@ -588,7 +589,11 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
   });
 
   it('supports Summary Utility Bar copy, interactive timestamp jump to Transcript, Action Item check toggle, and guided empty pipeline state', async () => {
-    const snap = buildDemoSnapshot('default');
+    const base = buildDemoSnapshot('default');
+    const snap: MeetingSnapshot = {
+      ...base,
+      config: { ...base.config, defaultEngine: 'local_whisper' },
+    };
     const bridge = makeMockBridge(snap);
     render(<App initialSnapshot={snap} injectedBridge={bridge} />);
 
@@ -660,7 +665,9 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       sizeBytes: 42000,
       updatedAt: '2026-12-04T10:05:00.000Z',
       includeTranscript: true,
-      browserName: 'Google Chrome',
+      pdfEngine: 'builtin-pdfmake',
+      engineName: 'Built-in PDF Engine (pdfmake)',
+      warnings: [],
       snapshot: updatedSnap,
     });
     const openPdf = vi.fn().mockResolvedValue({
@@ -778,7 +785,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     const unsummarized = base.meetings[1];
     const snapUnavailable: MeetingSnapshot = {
       ...base,
-      environment: { ...base.environment, conversationServiceReady: false },
+      environment: { ...base.environment, agyCliReady: false, conversationServiceReady: false },
       selectedMeeting: unsummarized,
     };
 
@@ -788,20 +795,20 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     expect(screen.queryByRole('note')).not.toBeInTheDocument();
     sideView.unmount();
 
-    // 2. Global Sidebar View without ConversationService: shows proactive inline note BEFORE clicking
+    // 2. Global Sidebar View without agy CLI / ConversationService: shows proactive 1-click agy setup note BEFORE clicking
     const globalUnavailableBridge = makeMockBridge(snapUnavailable);
     globalUnavailableBridge.canSendMessage = vi.fn().mockReturnValue(false);
     const globalUnavailableView = render(
       <App initialSnapshot={snapUnavailable} injectedBridge={globalUnavailableBridge} />
     );
-    expect(screen.getByRole('note')).toHaveTextContent(/เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ/);
+    expect(screen.getByRole('note')).toHaveTextContent(/ติดตั้ง agy CLI ครั้งเดียว/);
     globalUnavailableView.unmount();
 
-    // 3. Global Sidebar View WITH ConversationService ready: no fallback note, dispatches background chat, and surfaces stopped status
+    // 3. Global Sidebar View WITH ConversationService ready (and agyCliReady=false): no fallback note, dispatches background chat, and surfaces stopped status
     const snapReady: MeetingSnapshot = {
       ...base,
-      environment: { ...base.environment, conversationServiceReady: true },
-      config: { ...base.config, antigravityModel: 'pro' },
+      environment: { ...base.environment, agyCliReady: false, conversationServiceReady: true },
+      config: { ...base.config, defaultEngine: 'local_whisper', antigravityModel: 'pro' },
       selectedMeeting: unsummarized,
     };
     const globalReadyBridge = makeMockBridge(snapReady);
@@ -1109,7 +1116,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     });
   });
 
-  it('surfaces real host error when current-chat sendMessage fails and allows retrying in a new background chat', async () => {
+  it('auto-falls back to a new background chat when current-chat sendMessage fails, and surfaces real error if both fail', async () => {
     const base = buildDemoSnapshot('default');
     const transcriptOnly = {
       ...base.selectedMeeting!,
@@ -1121,11 +1128,13 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
     };
     const snap: MeetingSnapshot = {
       ...base,
+      environment: { ...base.environment, agyCliReady: false },
       config: { ...base.config, defaultEngine: 'local_whisper' },
       meetings: [transcriptOnly, ...base.meetings.slice(1)],
       selectedMeeting: transcriptOnly,
     };
 
+    // Case 1: target=current fails -> automatically falls back to target=new without manual retry click
     const bridge = makeMockBridge(snap);
     bridge.buildPrompt = vi.fn().mockResolvedValue({
       action: 'summarize',
@@ -1140,27 +1149,224 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       })
       .mockResolvedValueOnce({
         ok: true,
-        conversationId: 'conv-retry-bg-1',
+        conversationId: 'conv-auto-bg-1',
       });
 
-    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    const view1 = render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
+
+    await waitFor(() => {
+      expect(bridge.sendChatPrompt).toHaveBeenNthCalledWith(1, 'Summarize meeting from transcript', {
+        target: 'current',
+      });
+      expect(bridge.sendChatPrompt).toHaveBeenNthCalledWith(2, 'Summarize meeting from transcript', {
+        target: 'new',
+      });
+      expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    view1.unmount();
+
+    // Case 2: Both target=current and target=new fail -> surfaces error and keeps retry/prompt fallback
+    const failBridge = makeMockBridge(snap);
+    failBridge.buildPrompt = bridge.buildPrompt;
+    failBridge.sendChatPrompt = vi.fn().mockResolvedValue({
+      ok: false,
+      error: 'Host ปฏิเสธ ui/message (target=current): active turn in progress',
+    });
+
+    render(<App initialSnapshot={snap} injectedBridge={failBridge} />);
     fireEvent.click(screen.getByRole('button', { name: 'สรุปประชุม' }));
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(
         /ส่งคำสั่งเข้าแชทไม่สำเร็จ: Host ปฏิเสธ ui\/message \(target=current\): active turn in progress/
       );
-      expect(
-        screen.getByRole('button', { name: 'ลองส่งเข้าแชทใหม่ (Background)' })
-      ).toBeInTheDocument();
+      expect(screen.getByText('Prompt สำหรับ Agent')).toBeInTheDocument();
+    });
+  });
+
+  it('dispatches directly via agy CLI in Global View (and Side Pane) with live progress, auth recovery button, and 1-click setup when missing', async () => {
+    const base = buildDemoSnapshot('default');
+    const pendingMeeting = {
+      ...base.selectedMeeting!,
+      hasSummary: false,
+      summaryMarkdown: '',
+      summaryUpdatedAt: null,
+      hasTranscript: false,
+      hasAudioFiles: true,
+    };
+
+    // Case 1: agyCliReady === true in Global View (canSendMessage === false)
+    const readySnap: MeetingSnapshot = {
+      ...base,
+      environment: { ...base.environment, agyCliReady: true, agyCliPath: '/Users/me/.local/bin/agy' },
+      config: { ...base.config, defaultEngine: 'antigravity_native' },
+      meetings: [pendingMeeting, ...base.meetings.slice(1)],
+      selectedMeeting: pendingMeeting,
+    };
+    const bridge = makeMockBridge(readySnap);
+    bridge.canSendMessage = vi.fn().mockReturnValue(false);
+    bridge.startTranscription = vi.fn().mockResolvedValue({
+      ...readySnap,
+      transcriptionJob: {
+        meetingId: pendingMeeting.id,
+        engine: 'antigravity_native',
+        status: 'ready_for_agent',
+        percent: 100,
+        message: 'พร้อมส่ง',
+        agentPrompt: 'Analyze audio via agy',
+      },
+    });
+    bridge.dispatchBackground = vi.fn().mockResolvedValue({
+      ok: true,
+      runner: 'agy_cli',
+      title: `สรุปประชุม: ${pendingMeeting.title}`,
+      runState: 'RUN_STATE_RUNNING',
+      job: {
+        meetingId: pendingMeeting.id,
+        runner: 'agy_cli',
+        label: 'วิเคราะห์และสรุปด้วย Antigravity Native',
+        progressMessage: 'กำลังฟังไฟล์เสียง Chunk #1...',
+        logs: [
+          {
+            ts: '2026-12-11T09:45:00.000Z',
+            level: 'info',
+            message: 'เริ่มรัน Antigravity CLI (agy)...',
+            detail: 'model: ค่าเริ่มต้นของ agy',
+          },
+          {
+            ts: '2026-12-11T09:45:03.000Z',
+            level: 'step',
+            message: 'กำลังฟังไฟล์เสียง Chunk #1...',
+            detail: 'chunk-001-mix.m4a',
+          },
+        ],
+        baselineSummaryUpdatedAt: null,
+        startedAt: Date.now(),
+        status: 'running',
+      },
+    });
+    bridge.cancelBackgroundJob = vi.fn().mockResolvedValue({
+      ok: true,
+      cancelled: true,
+      killedProcess: true,
+      deletedConversation: false,
+      snapshot: { ...readySnap, backgroundAgentJob: null },
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'ลองส่งเข้าแชทใหม่ (Background)' }));
+    const view1 = render(<App initialSnapshot={readySnap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'วิเคราะห์และสรุป' }));
+
     await waitFor(() => {
-      expect(bridge.sendChatPrompt).toHaveBeenLastCalledWith('Summarize meeting from transcript', {
-        target: 'new',
-      });
-      expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toBeInTheDocument();
+      expect(bridge.dispatchBackground).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meetingId: pendingMeeting.id,
+          prompt: 'Analyze audio via agy',
+          runner: 'agy_cli',
+        })
+      );
+      expect(screen.getByRole('status', { name: 'สถานะ Background Agent' })).toHaveTextContent(
+        'กำลังฟังไฟล์เสียง Chunk #1...'
+      );
+    });
+    expect(bridge.sendChatPrompt).not.toHaveBeenCalled();
+
+    // Progress log panel is collapsed by default and toggles open/closed cleanly
+    expect(screen.queryByLabelText('บันทึกความคืบหน้า Antigravity CLI')).not.toBeInTheDocument();
+    const toggleLogBtn = screen.getByRole('button', { name: 'ดู Log (2)' });
+    fireEvent.click(toggleLogBtn);
+    expect(screen.getByLabelText('บันทึกความคืบหน้า Antigravity CLI')).toHaveTextContent(
+      /เริ่มรัน Antigravity CLI \(agy\)/
+    );
+    expect(screen.getByLabelText('บันทึกความคืบหน้า Antigravity CLI')).toHaveTextContent(
+      /chunk-001-mix\.m4a/
+    );
+    expect(screen.getByRole('button', { name: 'คัดลอก Log' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'ซ่อน Log' }));
+    expect(screen.queryByLabelText('บันทึกความคืบหน้า Antigravity CLI')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'ยกเลิก' }));
+    await waitFor(() => {
+      expect(screen.getByText('ยกเลิกการทำงานของ agy CLI แล้ว')).toBeInTheDocument();
+    });
+    view1.unmount();
+
+    // Case 2: agyCliReady === false in Global View -> shows 1-click "ติดตั้ง & ล็อกอิน agy" button
+    const notInstalledSnap: MeetingSnapshot = {
+      ...readySnap,
+      environment: { ...readySnap.environment, agyCliReady: false, agyCliPath: null },
+    };
+    const setupBridge = makeMockBridge(notInstalledSnap);
+    setupBridge.canSendMessage = vi.fn().mockReturnValue(false);
+    setupBridge.setupAgy = vi.fn().mockResolvedValue({
+      ok: true,
+      launched: true,
+      mode: 'install_and_login',
+      agyCliReady: false,
+      agyCliPath: null,
+      command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash && agy',
+      message: 'เปิด Terminal เพื่อติดตั้งและล็อกอิน agy CLI แล้ว',
+      snapshot: notInstalledSnap,
+    });
+
+    const view2 = render(<App initialSnapshot={notInstalledSnap} injectedBridge={setupBridge} />);
+    const installBtn = screen.getByRole('button', { name: 'ติดตั้ง & ล็อกอิน agy' });
+    fireEvent.click(installBtn);
+
+    await waitFor(() => {
+      expect(setupBridge.setupAgy).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'auto' })
+      );
+      expect(
+        screen.getByText('เปิด Terminal เพื่อติดตั้งและล็อกอิน agy CLI แล้ว')
+      ).toBeInTheDocument();
+    });
+    view2.unmount();
+
+    // Case 3: agy CLI stopped with needsAuth === true -> shows 1-click "ล็อกอิน agy" button and preserved log toggle in error banner
+    const needsAuthSnap: MeetingSnapshot = {
+      ...readySnap,
+      backgroundAgentJob: {
+        meetingId: pendingMeeting.id,
+        runner: 'agy_cli',
+        label: 'วิเคราะห์และสรุป',
+        logs: [
+          {
+            ts: '2026-12-11T09:46:00.000Z',
+            level: 'error',
+            message: 'Authentication required. Please run agy login.',
+          },
+        ],
+        startedAt: Date.now() - 2000,
+        status: 'stopped',
+        needsAuth: true,
+        error: 'Antigravity CLI (agy) ยังไม่ได้ล็อกอิน — กดปุ่ม "ล็อกอิน agy" เพื่อเข้าสู่ระบบครั้งเดียว แล้วลองใหม่',
+      },
+    };
+    const authBridge = makeMockBridge(needsAuthSnap);
+    authBridge.setupAgy = vi.fn().mockResolvedValue({
+      ok: true,
+      launched: true,
+      mode: 'login',
+      agyCliReady: true,
+      agyCliPath: '/Users/me/.local/bin/agy',
+      command: 'agy',
+      message: 'เปิด Terminal เพื่อล็อกอิน agy CLI แล้ว',
+      snapshot: needsAuthSnap,
+    });
+
+    render(<App initialSnapshot={needsAuthSnap} injectedBridge={authBridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'ดู Log (1)' }));
+    expect(screen.getByLabelText('บันทึกความคืบหน้า Antigravity CLI')).toHaveTextContent(
+      /Authentication required/
+    );
+    const loginBtn = screen.getByRole('button', { name: 'ล็อกอิน agy' });
+    fireEvent.click(loginBtn);
+    await waitFor(() => {
+      expect(authBridge.setupAgy).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'login' })
+      );
     });
   });
 
@@ -1201,5 +1407,54 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       });
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
+  });
+
+  it('supports Windows live recording, System Tray tip, and Windows mic privacy banner', async () => {
+    const base = buildDemoSnapshot('empty');
+    const winDeniedSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: null,
+      meetings: [],
+      environment: {
+        ...base.environment,
+        platform: 'win32',
+        arch: 'x64',
+        liveRecordingSupported: true,
+        nativeRecorderReady: true,
+        permissions: {
+          platform: 'win32',
+          arch: 'x64',
+          micPermission: 'denied',
+          screenPermission: true,
+          devices: [],
+        },
+      },
+    };
+    const bridge = makeMockBridge(winDeniedSnap);
+    const view1 = render(<App initialSnapshot={winDeniedSnap} injectedBridge={bridge} />);
+
+    const recordBtn = screen.getByRole('button', { name: /อัดเสียงประชุม/ });
+    expect(recordBtn).not.toBeDisabled();
+    expect(screen.getByText(/Windows ปิดสิทธิ์ไมโครโฟนสำหรับแอปเดสก์ท็อป/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'เปิด Windows Privacy Settings' }));
+    await waitFor(() => {
+      expect(bridge.permissions).toHaveBeenCalledWith('open_mic');
+    });
+    view1.unmount();
+
+    const winRecBase = buildDemoSnapshot('recording');
+    const winRecSnap: MeetingSnapshot = {
+      ...winRecBase,
+      environment: {
+        ...winRecBase.environment,
+        platform: 'win32',
+        arch: 'x64',
+        liveRecordingSupported: true,
+        nativeRecorderReady: true,
+      },
+    };
+    const recBridge = makeMockBridge(winRecSnap);
+    render(<App initialSnapshot={winRecSnap} injectedBridge={recBridge} />);
+    expect(screen.getByText(/Windows System Tray/)).toBeInTheDocument();
   });
 });

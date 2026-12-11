@@ -128,20 +128,32 @@ export const TranscriptionJobSchema = z.object({
   updatedAt: z.string().optional(),
 });
 
+export const BackgroundJobLogSchema = z.object({
+  ts: z.string(),
+  level: z.enum(['info', 'step', 'warn', 'error']).default('info'),
+  message: z.string(),
+  detail: z.string().nullable().optional(),
+});
+
 export const BackgroundAgentJobSchema = z.object({
   meetingId: z.string(),
   conversationId: z.string().optional(),
+  runner: z.enum(['agy_cli', 'conversation_service']).optional(),
   title: z.string().optional(),
   label: z.string().default('วิเคราะห์และสรุปประชุม'),
+  progressMessage: z.string().nullable().optional(),
+  logs: z.array(BackgroundJobLogSchema).default([]).optional(),
   baselineSummaryUpdatedAt: z.string().nullable().optional(),
   startedAt: z.number(),
   status: z.enum(['running', 'stopped']).default('running'),
   runState: z.string().optional(),
+  needsAuth: z.boolean().optional(),
   error: z.string().nullable().optional(),
 });
 
 export const DispatchBackgroundResultSchema = z.object({
   ok: z.boolean(),
+  runner: z.string().optional(),
   conversationId: z.string().optional(),
   title: z.string().optional(),
   runState: z.string().optional(),
@@ -165,7 +177,10 @@ export const EnvironmentSchema = z.object({
   whisperBinaryPath: z.string().nullable().optional(),
   whisperModelPath: z.string().nullable().optional(),
   pdfReady: z.boolean().optional(),
+  pdfEngine: z.string().optional(),
   pdfBrowserPath: z.string().nullable().optional(),
+  agyCliReady: z.boolean().optional(),
+  agyCliPath: z.string().nullable().optional(),
   conversationServiceReady: z.boolean().optional(),
 });
 
@@ -177,8 +192,11 @@ export const MeetingConfigUiSchema = z.object({
   chunkSeconds: z.number(),
   whisperBinaryPath: z.string(),
   whisperModelPath: z.string(),
+  agyCliPath: z.string().optional(),
+  agyCliModel: z.string().optional(),
   detectedWhisperBinary: z.string().nullable().optional(),
   detectedWhisperModel: z.string().nullable().optional(),
+  detectedAgyCli: z.string().nullable().optional(),
   hasGeminiApiKey: z.boolean(),
   geminiApiKeyMasked: z.string(),
   geminiModel: z.string(),
@@ -186,6 +204,8 @@ export const MeetingConfigUiSchema = z.object({
   pdfOrgName: z.string().optional(),
   pdfLogoPath: z.string().optional(),
   pdfFooterText: z.string().optional(),
+  pdfEngine: z.string().optional(),
+  pdfEngineName: z.string().optional(),
   detectedPdfBrowser: z.string().nullable().optional(),
 });
 
@@ -271,6 +291,9 @@ export const ExportPdfResultSchema = z.object({
   sizeBytes: z.number(),
   updatedAt: z.string(),
   includeTranscript: z.boolean(),
+  pdfEngine: z.string().optional(),
+  engineName: z.string().optional(),
+  warnings: z.array(z.string()).optional(),
   browserName: z.string().nullable().optional(),
   snapshot: MeetingSnapshotSchema,
 });
@@ -284,9 +307,21 @@ export const PickLogoResultSchema = z.object({
 export const CancelBgJobResultSchema = z.object({
   ok: z.boolean(),
   cancelled: z.boolean(),
+  killedProcess: z.boolean().optional(),
   deletedConversation: z.boolean(),
   conversationId: z.string().nullable().optional(),
   deleteError: z.string().nullable().optional(),
+  snapshot: MeetingSnapshotSchema,
+});
+
+export const SetupAgyResultSchema = z.object({
+  ok: z.boolean(),
+  launched: z.boolean(),
+  mode: z.string(),
+  agyCliReady: z.boolean(),
+  agyCliPath: z.string().nullable().optional(),
+  command: z.string().nullable().optional(),
+  message: z.string().nullable().optional(),
   snapshot: MeetingSnapshotSchema,
 });
 
@@ -297,6 +332,7 @@ export type ActionItem = z.infer<typeof ActionItemSchema>;
 export type MeetingItem = z.infer<typeof MeetingItemSchema>;
 export type RecordingStatus = z.infer<typeof RecordingStatusSchema>;
 export type TranscriptionJob = z.infer<typeof TranscriptionJobSchema>;
+export type BackgroundJobLog = z.infer<typeof BackgroundJobLogSchema>;
 export type BackgroundAgentJob = z.infer<typeof BackgroundAgentJobSchema>;
 export type DispatchBackgroundResult = z.infer<typeof DispatchBackgroundResultSchema>;
 export type RecentProject = z.infer<typeof RecentProjectSchema>;
@@ -309,3 +345,4 @@ export type AudioPlayback = z.infer<typeof AudioPlaybackSchema>;
 export type ExportPdfResult = z.infer<typeof ExportPdfResultSchema>;
 export type PickLogoResult = z.infer<typeof PickLogoResultSchema>;
 export type CancelBgJobResult = z.infer<typeof CancelBgJobResultSchema>;
+export type SetupAgyResult = z.infer<typeof SetupAgyResultSchema>;

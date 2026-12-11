@@ -2,7 +2,7 @@
 name: meeting-notes
 description: >-
   Record, transcribe, and summarize meetings with Along Meeting (MCP App) — supports
-  macOS Dual-Channel System Audio + Mic capture, audio file import, Local Offline Whisper
+  macOS & Windows Dual-Channel System Audio + Mic capture, audio file import, Local Offline Whisper
   (whisper.cpp) or Antigravity Native audio analysis, Multi-Template MOM generation
   (General MOM, Client Discovery, Standup/Sprint, Tech Review), and optional Human-in-the-loop
   handoff to PRD, PM Workspace, ClickUp, or Google Sheets.

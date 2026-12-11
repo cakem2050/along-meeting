@@ -661,7 +661,7 @@ export function saveTranscript(
   const updatedMeta = {
     ...current,
     status: current.status === 'summarized' ? 'summarized' : 'transcribed',
-    analysisEngine: engine || current.analysisEngine || 'local_whisper',
+    analysisEngine: engine || current.analysisEngine || 'antigravity_native',
     language: language || current.language,
     transcribedChunkIndices: finalTranscribedChunkIndices,
     transcriptUpdatedAt: nowIso,

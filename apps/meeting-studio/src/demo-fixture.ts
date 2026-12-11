@@ -1,7 +1,9 @@
 import type { MeetingBridge } from './bridge/meeting-bridge';
 import type { MeetingItem, MeetingSnapshot } from './schema/meeting-schema';
 
-export function buildDemoSnapshot(mode: 'default' | 'recording' | 'empty' = 'default'): MeetingSnapshot {
+export function buildDemoSnapshot(
+  mode: 'default' | 'recording' | 'empty' | 'analyzing' = 'default'
+): MeetingSnapshot {
   const sampleMeetings: MeetingItem[] =
     mode === 'empty'
       ? []
@@ -168,17 +170,21 @@ export function buildDemoSnapshot(mode: 'default' | 'recording' | 'empty' = 'def
       whisperReady: true,
       whisperBinaryPath: '/usr/local/bin/whisper-cli',
       whisperModelPath: '/Users/sukapat/.gemini/config/plugin-data/along-meeting/models/ggml-large-v3-turbo-q5_0.bin',
+      agyCliReady: true,
+      agyCliPath: '/Users/sukapat/.local/bin/agy',
     },
     config: {
-      defaultEngine: 'local_whisper',
+      defaultEngine: 'antigravity_native',
       defaultSource: 'both',
       defaultTemplate: 'general_mom',
       defaultLanguage: 'th',
       chunkSeconds: 300,
       whisperBinaryPath: '',
       whisperModelPath: '',
+      agyCliPath: '',
       detectedWhisperBinary: '/usr/local/bin/whisper-cli',
       detectedWhisperModel: 'ggml-large-v3-turbo-q5_0.bin',
+      detectedAgyCli: '/Users/sukapat/.local/bin/agy',
       hasGeminiApiKey: false,
       geminiApiKeyMasked: '',
       geminiModel: 'gemini-2.5-flash',
@@ -225,8 +231,57 @@ export function buildDemoSnapshot(mode: 'default' | 'recording' | 'empty' = 'def
             lastError: null,
           },
     transcriptionJob: null,
+    ...(mode === 'analyzing' && sampleMeetings[1]
+      ? {
+          backgroundAgentJob: {
+            meetingId: sampleMeetings[1].id,
+            runner: 'agy_cli' as const,
+            title: `สรุปประชุม: ${sampleMeetings[1].title}`,
+            label: 'วิเคราะห์และสรุปด้วย Antigravity Native',
+            progressMessage: 'กำลังฟังไฟล์เสียง Chunk #2...',
+            logs: [
+              {
+                ts: '2026-12-11T02:45:01.000Z',
+                level: 'info' as const,
+                message: 'เริ่มรัน Antigravity CLI (agy)...',
+                detail: 'model: ค่าเริ่มต้นของ agy',
+              },
+              {
+                ts: '2026-12-11T02:45:02.000Z',
+                level: 'info' as const,
+                message: 'เชื่อมต่อ Antigravity CLI (agy) สำเร็จ',
+              },
+              {
+                ts: '2026-12-11T02:45:05.000Z',
+                level: 'step' as const,
+                message: 'กำลังโหลดแนวทางสรุปประชุม (meeting-notes)...',
+                detail: 'SKILL.md',
+              },
+              {
+                ts: '2026-12-11T02:45:09.000Z',
+                level: 'step' as const,
+                message: 'กำลังฟังไฟล์เสียง Chunk #1...',
+                detail: 'chunk-001-mix.m4a',
+              },
+              {
+                ts: '2026-12-11T02:45:24.000Z',
+                level: 'step' as const,
+                message: 'กำลังฟังไฟล์เสียง Chunk #2...',
+                detail: 'chunk-002-mix.m4a',
+              },
+            ],
+            baselineSummaryUpdatedAt: null,
+            startedAt: Date.now() - 25_000,
+            status: 'running' as const,
+            runState: 'RUN_STATE_RUNNING',
+            needsAuth: false,
+            error: null,
+          },
+        }
+      : {}),
     meetings: sampleMeetings,
-    selectedMeeting: sampleMeetings[0] || null,
+    selectedMeeting:
+      mode === 'analyzing' ? sampleMeetings[1] || sampleMeetings[0] || null : sampleMeetings[0] || null,
     recentProjects: [
       {
         path: '/Users/sukapat/Documents/Jobs/agent-skills',

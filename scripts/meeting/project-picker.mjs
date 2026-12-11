@@ -276,6 +276,7 @@ export async function pickProjectFolderNative(options = {}, deps = {}) {
       {
         timeout: NATIVE_PICKER_TIMEOUT_MS,
         encoding: 'utf-8',
+        windowsHide: true,
         env: {
           ...process.env,
           AM_PICKER_START: startDir,
@@ -358,8 +359,14 @@ export async function revealFolderInOs(projectPath, deps = {}) {
       : { ok: false, openedPath: targetDir, message: res.stderr.trim() || 'ไม่สามารถเปิด Finder ได้' };
   }
   if (platform === 'win32') {
-    const res = await execFn('explorer.exe', [targetDir], { timeout: 10_000, encoding: 'utf-8' });
-    return res.ok
+    // Note: explorer.exe on Windows frequently returns exit code 1 even when opening succeeded.
+    const res = await execFn('explorer.exe', [targetDir], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      windowsHide: true,
+    });
+    const opened = res.ok || (res.errCode !== 'ENOENT' && res.exitCode === 1 && !res.stderr.trim());
+    return opened
       ? { ok: true, openedPath: targetDir, message: null }
       : { ok: false, openedPath: targetDir, message: res.stderr.trim() || 'ไม่สามารถเปิด Explorer ได้' };
   }
@@ -383,7 +390,11 @@ export async function openFileInOs(filePath, deps = {}) {
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิดไฟล์ได้' };
   }
   if (platform === 'win32') {
-    const res = await execFn('cmd.exe', ['/c', 'start', '', normalized], { timeout: 10_000, encoding: 'utf-8' });
+    const res = await execFn('cmd.exe', ['/c', 'start', '', normalized], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      windowsHide: true,
+    });
     return res.ok
       ? { ok: true, openedPath: normalized, message: null }
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิดไฟล์ได้' };
@@ -408,8 +419,14 @@ export async function revealFileInOs(filePath, deps = {}) {
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิด Finder ได้' };
   }
   if (platform === 'win32') {
-    const res = await execFn('explorer.exe', [`/select,${normalized}`], { timeout: 10_000, encoding: 'utf-8' });
-    return res.ok
+    // explorer.exe /select,<path> also commonly exits with code 1 on success
+    const res = await execFn('explorer.exe', [`/select,${normalized}`], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      windowsHide: true,
+    });
+    const opened = res.ok || (res.errCode !== 'ENOENT' && res.exitCode === 1 && !res.stderr.trim());
+    return opened
       ? { ok: true, openedPath: normalized, message: null }
       : { ok: false, openedPath: normalized, message: res.stderr.trim() || 'ไม่สามารถเปิด Explorer ได้' };
   }
@@ -425,7 +442,7 @@ export async function pickImageFileNative(options = {}, deps = {}) {
   const promptText =
     typeof options.prompt === 'string' && options.prompt.trim().length > 0
       ? options.prompt.trim()
-      : 'เลือกไฟล์โลโก้องค์กร (PNG, JPG, SVG, WebP)';
+      : 'เลือกไฟล์โลโก้องค์กร (PNG, JPG, SVG)';
 
   let startDir = os.homedir();
   if (typeof options.defaultPath === 'string' && options.defaultPath.trim().length > 0) {
@@ -441,7 +458,7 @@ export async function pickImageFileNative(options = {}, deps = {}) {
       'on run argv',
       '  set startPath to item 1 of argv',
       '  set promptText to item 2 of argv',
-      '  set chosenFile to choose file with prompt promptText of type {"public.png", "public.jpeg", "public.svg-image", "org.webp"} default location (POSIX file startPath)',
+      '  set chosenFile to choose file with prompt promptText of type {"public.png", "public.jpeg", "public.svg-image"} default location (POSIX file startPath)',
       '  return POSIX path of chosenFile',
       'end run',
     ].join('\n');
@@ -469,6 +486,54 @@ export async function pickImageFileNative(options = {}, deps = {}) {
       status: 'error',
       path: null,
       message: `ไม่สามารถเปิดหน้าต่างเลือกไฟล์ภาพได้: ${res.stderr.trim() || 'Unknown error'}`,
+    };
+  }
+
+  if (platform === 'win32') {
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
+      '$dlg.Title = $env:AM_PICKER_PROMPT',
+      '$dlg.Filter = "Image Files (*.png;*.jpg;*.jpeg;*.svg)|*.png;*.jpg;*.jpeg;*.svg|All Files (*.*)|*.*"',
+      'if ($env:AM_PICKER_START -and (Test-Path -LiteralPath $env:AM_PICKER_START)) { $dlg.InitialDirectory = $env:AM_PICKER_START }',
+      '$result = $dlg.ShowDialog()',
+      'if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dlg.FileName) }',
+    ].join('; ');
+
+    const res = await execFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-STA', '-Command', psScript],
+      {
+        timeout: NATIVE_PICKER_TIMEOUT_MS,
+        encoding: 'utf-8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          AM_PICKER_START: startDir,
+          AM_PICKER_PROMPT: promptText,
+        },
+      }
+    );
+
+    if (res.errCode === 'ENOENT') {
+      return {
+        status: 'unsupported',
+        path: null,
+        message: 'ไม่พบ PowerShell บนระบบ กรุณาระบุ path ของไฟล์ภาพโดยตรง',
+      };
+    }
+    if (res.killed) {
+      return { status: 'cancelled', path: null, message: 'หมดเวลาการรอเลือกไฟล์ภาพ' };
+    }
+    if (res.ok) {
+      const picked = res.stdout.trim();
+      if (!picked) return { status: 'cancelled', path: null, message: null };
+      return { status: 'picked', path: path.resolve(picked), message: null };
+    }
+    return {
+      status: 'error',
+      path: null,
+      message: `ไม่สามารถเปิดหน้าต่างเลือกไฟล์ภาพของ Windows ได้: ${res.stderr.trim() || 'Unknown error'}`,
     };
   }
 

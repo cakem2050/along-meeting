@@ -1,9 +1,7 @@
-import { execFile, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { MEETING_TEMPLATES, REPO_ROOT } from './meeting-config.mjs';
 import {
   ensureMeetingsGitignore,
@@ -11,338 +9,211 @@ import {
   getMeeting,
   recordPdfReportState,
 } from './meeting-store.mjs';
+import pdfmake from './vendor/pdf-engine.mjs';
 
-const PDF_RENDER_TIMEOUT_MS = 45_000;
+export const PDF_ENGINE_ID = 'builtin-pdfmake';
+export const PDF_ENGINE_DISPLAY_NAME = 'Built-in PDF Engine (pdfmake)';
+
 const MAX_LOGO_BYTES = 2 * 1024 * 1024;
-const ALLOWED_LOGO_MIMES = {
+const ALLOWED_RASTER_LOGO_MIMES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
-  '.webp': 'image/webp',
 };
 
-function findExecutable(candidates) {
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    if (path.isAbsolute(candidate)) {
-      if (fs.existsSync(candidate)) return candidate;
-      continue;
-    }
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    const res = spawnSync(cmd, [candidate], { encoding: 'utf-8', timeout: 3000 });
-    if (res.status === 0 && res.stdout) {
-      const first = res.stdout.trim().split(/\r?\n/)[0]?.trim();
-      if (first && fs.existsSync(first)) return first;
-    }
+const FONTS_DIR = path.join(REPO_ROOT, 'assets', 'fonts');
+const FONT_MAIN = 'IBMPlexSansThai';
+const FONT_SEMI = 'IBMPlexSansThaiSemi';
+const FONT_MONO = 'IBMPlexMono';
+
+const COLOR_SLATE_900 = '#0f172a';
+const COLOR_SLATE_800 = '#1e293b';
+const COLOR_SLATE_700 = '#334155';
+const COLOR_SLATE_600 = '#475569';
+const COLOR_SLATE_500 = '#64748b';
+const COLOR_SLATE_400 = '#94a3b8';
+const COLOR_SLATE_300 = '#cbd5e1';
+const COLOR_SLATE_200 = '#e2e8f0';
+const COLOR_SLATE_100 = '#f1f5f9';
+const COLOR_SLATE_50 = '#f8fafc';
+const COLOR_LINK = '#1d4ed8';
+
+const THAI_REGEX = /[\u0E00-\u0E7F]/;
+const NON_ASCII_REGEX = /[^\u0020-\u007E\t\r\n]/;
+
+let thaiSegmenter = null;
+function getThaiSegmenter() {
+  if (!thaiSegmenter && typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    thaiSegmenter = new Intl.Segmenter('th', { granularity: 'word' });
   }
-  return null;
+  return thaiSegmenter;
 }
 
-export function detectPdfBrowser(customPath = '') {
-  const candidates = [
-    customPath || '',
-    process.env.ALONG_MEETING_BROWSER_PATH || '',
-    process.env.CHROME_PATH || '',
-  ];
+const EMOJI_REPLACEMENTS = [
+  [/✅/g, '[OK]'],
+  [/❌/g, '[X]'],
+  [/⚠️?/g, '[!]'],
+  [/📌|📍/g, '•'],
+  [/🔴|🟠|🟡|🟢|🔵|🟣|⚫|⚪/g, '•'],
+  [/➡️?|➜|➔|→/g, '->'],
+  [/⬅️?|←/g, '<-'],
+  [/✓|✔/g, '[OK]'],
+];
 
-  if (process.platform === 'darwin') {
-    candidates.push(
-      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      '/Applications/Chromium.app/Contents/MacOS/Chromium',
-      '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-      path.join(os.homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
-      path.join(os.homedir(), 'Applications/Brave Browser.app/Contents/MacOS/Brave Browser'),
-      path.join(os.homedir(), 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
-    );
-  } else if (process.platform === 'win32') {
-    candidates.push(
-      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-      'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe'
-    );
-  } else {
-    candidates.push(
-      'google-chrome',
-      'google-chrome-stable',
-      'chromium',
-      'chromium-browser',
-      'brave-browser',
-      'microsoft-edge'
-    );
+/**
+ * Replace common meeting emojis with readable ASCII/symbol markers and strip
+ * remaining color emojis / variation selectors so TTF fonts never render tofu boxes.
+ */
+export function sanitizePdfText(raw) {
+  let text = String(raw ?? '').replace(/\r\n?/g, '\n');
+  for (const [pattern, replacement] of EMOJI_REPLACEMENTS) {
+    text = text.replace(pattern, replacement);
   }
-
-  return findExecutable(candidates);
-}
-
-export function getBrowserDisplayName(browserPath) {
-  if (!browserPath) return null;
-  const lower = browserPath.toLowerCase();
-  if (lower.includes('google chrome canary')) return 'Google Chrome Canary';
-  if (lower.includes('google chrome') || lower.includes('chrome')) return 'Google Chrome';
-  if (lower.includes('brave')) return 'Brave Browser';
-  if (lower.includes('edge') || lower.includes('msedge')) return 'Microsoft Edge';
-  if (lower.includes('chromium')) return 'Chromium';
-  return path.basename(browserPath);
-}
-
-export function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function renderInlineMarkdown(raw) {
-  let text = escapeHtml(raw);
-  // Inline code first (store placeholders so inner chars are untouched)
-  const codeSpans = [];
-  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
-
-  // Safe links [label](https://...)
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}">${label}</a>`;
-  });
-
-  // Bold **text** or __text__
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
-
-  // Italic *text*
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
-
-  // Timestamp pills like [04:12] or [01:04:12]
-  text = text.replace(
-    /\[(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?)\]/g,
-    '<span class="ts-pill">$1</span>'
-  );
-
-  // Restore inline code
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || '');
+  // Remove remaining pictographic emojis, regional indicators, skin-tone modifiers, and variation selectors
+  text = text.replace(/[\uFE0E\uFE0F\u200D]/g, '');
+  text = text.replace(/\p{Extended_Pictographic}/gu, '');
+  text = text.replace(/[\u{1F1E6}-\u{1F1FF}]/gu, '');
+  // Clean up accidental double spaces introduced by stripped emojis (preserve intentional newlines)
+  text = text.replace(/ {2,}/g, ' ');
   return text;
 }
 
-function isTableDivider(line) {
-  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
-}
+/**
+ * Insert Zero-Width Space (\u200B) at Thai word boundaries using Node 20+
+ * built-in Intl.Segmenter so pdfmake wraps Thai paragraphs cleanly without mid-word breaks.
+ */
+export function segmentThaiText(raw, { preserveShort = false } = {}) {
+  const text = sanitizePdfText(raw);
+  if (!text || !THAI_REGEX.test(text)) return text;
+  if (preserveShort && text.length <= 24 && !/\s/.test(text)) return text;
 
-function parseTableRow(line) {
-  let trimmed = line.trim();
-  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
-  return trimmed.split('|').map((cell) => cell.trim());
-}
+  const seg = getThaiSegmenter();
+  if (!seg) return text;
 
-export function markdownToHtml(markdown, { stripFirstH1 = false } = {}) {
-  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
-  let i = 0;
-  let strippedH1 = false;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i += 1;
-      continue;
-    }
-
-    // Fenced code block
-    if (trimmed.startsWith('```')) {
-      const codeLines = [];
-      i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(escapeHtml(lines[i]));
-        i += 1;
+  for (const { segment } of seg.segment(text)) {
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      const prevEndsBreak = /[\s\-\/(\[{]$/.test(prev);
+      const currStartsBreak = /^[\s\.,;:!?)\]}\u0E46]/.test(segment);
+      if (!prevEndsBreak && !currStartsBreak) {
+        out.push('\u200B');
       }
-      if (i < lines.length) i += 1;
-      out.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
-      continue;
     }
+    out.push(segment);
+  }
+  return out.join('');
+}
 
-    // Horizontal rule
-    if (/^([-*_])\1{2,}$/.test(trimmed)) {
-      out.push('<hr />');
-      i += 1;
-      continue;
-    }
+export function isAsciiOnly(str) {
+  return !NON_ASCII_REGEX.test(String(str ?? ''));
+}
 
-    // Headings
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const content = headingMatch[2].trim();
-      if (stripFirstH1 && !strippedH1 && level === 1) {
-        strippedH1 = true;
-        i += 1;
-        continue;
-      }
-      const tag = `h${Math.min(4, level + 1)}`;
-      out.push(`<${tag}>${renderInlineMarkdown(content)}</${tag}>`);
-      i += 1;
-      continue;
-    }
+let fontsConfigured = false;
+function ensurePdfEngineConfigured() {
+  if (fontsConfigured) return;
 
-    // GFM Table
-    if (line.includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
-      const headers = parseTableRow(line);
-      i += 2;
-      const rows = [];
-      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        rows.push(parseTableRow(lines[i]));
-        i += 1;
-      }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${rows
-        .map(
-          (row) =>
-            `<tr>${headers.map((_, colIdx) => `<td>${renderInlineMarkdown(row[colIdx] || '')}</td>`).join('')}</tr>`
-        )
-        .join('')}</tbody>`;
-      out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
-      continue;
-    }
+  const regular = path.join(FONTS_DIR, 'IBMPlexSansThai-Regular.ttf');
+  const semiBold = path.join(FONTS_DIR, 'IBMPlexSansThai-SemiBold.ttf');
+  const bold = path.join(FONTS_DIR, 'IBMPlexSansThai-Bold.ttf');
+  const mono = path.join(FONTS_DIR, 'IBMPlexMono-Regular.ttf');
 
-    // Blockquote
-    if (trimmed.startsWith('>')) {
-      const quoteLines = [];
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
-        i += 1;
-      }
-      out.push(`<blockquote>${quoteLines.map((l) => renderInlineMarkdown(l)).join('<br />')}</blockquote>`);
-      continue;
-    }
-
-    // Unordered list
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        const rawItem = lines[i].replace(/^\s*[-*+]\s+/, '');
-        const checkMatch = rawItem.match(/^\[( |x|X)\]\s+(.*)$/);
-        if (checkMatch) {
-          const checked = checkMatch[1].toLowerCase() === 'x';
-          items.push(
-            `<li class="task-item"><span class="task-box ${checked ? 'checked' : ''}">${checked ? '✓' : ''}</span><span>${renderInlineMarkdown(checkMatch[2])}</span></li>`
-          );
-        } else {
-          items.push(`<li>${renderInlineMarkdown(rawItem)}</li>`);
-        }
-        i += 1;
-      }
-      out.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const rawItem = lines[i].replace(/^\s*\d+\.\s+/, '');
-        items.push(`<li>${renderInlineMarkdown(rawItem)}</li>`);
-        i += 1;
-      }
-      out.push(`<ol>${items.join('')}</ol>`);
-      continue;
-    }
-
-    // Paragraph
-    const paraLines = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^(#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|([-*_])\2{2,}$)/.test(lines[i].trim()) &&
-      !(lines[i].includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1]))
-    ) {
-      paraLines.push(lines[i].trim());
-      i += 1;
-    }
-    if (paraLines.length > 0) {
-      out.push(`<p>${paraLines.map((l) => renderInlineMarkdown(l)).join('<br />')}</p>`);
-    } else {
-      i += 1;
+  for (const fontFile of [regular, semiBold, bold, mono]) {
+    if (!fs.existsSync(fontFile)) {
+      throw new Error(`ไม่พบไฟล์ฟอนต์สำหรับสร้าง PDF: ${fontFile}`);
     }
   }
 
-  return out.join('\n');
+  const resolvedFontsDir = path.resolve(FONTS_DIR);
+  pdfmake.setUrlAccessPolicy(() => false);
+  pdfmake.setLocalAccessPolicy((filePath) => {
+    const resolved = path.resolve(filePath);
+    return resolved === resolvedFontsDir || resolved.startsWith(`${resolvedFontsDir}${path.sep}`);
+  });
+
+  pdfmake.setFonts({
+    [FONT_MAIN]: {
+      normal: regular,
+      bold,
+      italics: regular,
+      bolditalics: bold,
+    },
+    [FONT_SEMI]: {
+      normal: semiBold,
+      bold,
+      italics: semiBold,
+      bolditalics: bold,
+    },
+    [FONT_MONO]: {
+      normal: mono,
+      bold: mono,
+      italics: mono,
+      bolditalics: mono,
+    },
+  });
+
+  fontsConfigured = true;
 }
 
-function buildLocalFontFaceCss() {
-  const fontDefs = [
-    {
-      family: 'IBM Plex Sans Thai',
-      weight: 400,
-      file: path.join(
-        REPO_ROOT,
-        'apps/meeting-studio/node_modules/@fontsource/ibm-plex-sans-thai/files/ibm-plex-sans-thai-thai-400-normal.woff2'
-      ),
-    },
-    {
-      family: 'IBM Plex Sans Thai',
-      weight: 600,
-      file: path.join(
-        REPO_ROOT,
-        'apps/meeting-studio/node_modules/@fontsource/ibm-plex-sans-thai/files/ibm-plex-sans-thai-thai-600-normal.woff2'
-      ),
-    },
-    {
-      family: 'IBM Plex Sans Thai',
-      weight: 700,
-      file: path.join(
-        REPO_ROOT,
-        'apps/meeting-studio/node_modules/@fontsource/ibm-plex-sans-thai/files/ibm-plex-sans-thai-thai-700-normal.woff2'
-      ),
-    },
-    {
-      family: 'Inter',
-      weight: '100 900',
-      file: path.join(
-        REPO_ROOT,
-        'apps/meeting-studio/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2'
-      ),
-    },
-  ];
-
-  const rules = [];
-  for (const def of fontDefs) {
-    if (fs.existsSync(def.file)) {
-      const url = pathToFileURL(def.file).href;
-      rules.push(
-        `@font-face { font-family: '${def.family}'; font-style: normal; font-weight: ${def.weight}; font-display: swap; src: url('${url}') format('woff2'); }`
-      );
-    }
+/**
+ * Load an organization logo for pdfmake.
+ * Supports PNG, JPG/JPEG, and SVG. Legacy .webp paths return a non-fatal warning.
+ */
+export function loadLogoAsset(logoPath) {
+  if (typeof logoPath !== 'string' || !logoPath.trim()) {
+    return { ok: false, warning: null };
   }
-  return rules.join('\n');
-}
-
-function loadLogoDataUrl(logoPath) {
-  if (typeof logoPath !== 'string' || !logoPath.trim()) return null;
   let resolved = logoPath.trim();
   if (resolved.startsWith('~/')) {
     resolved = path.join(os.homedir(), resolved.slice(2));
   }
   resolved = path.resolve(resolved);
-  if (!fs.existsSync(resolved)) return null;
+  if (!fs.existsSync(resolved)) {
+    return { ok: false, warning: null };
+  }
+
   const ext = path.extname(resolved).toLowerCase();
-  const mime = ALLOWED_LOGO_MIMES[ext];
-  if (!mime) return null;
+  if (ext === '.webp') {
+    return {
+      ok: false,
+      warning: 'โลโก้ฟอร์แมต .webp ไม่รองรับใน PDF engine ปัจจุบัน (ข้ามโลโก้ — กรุณาใช้ .png, .jpg หรือ .svg)',
+    };
+  }
+
+  let stat;
   try {
-    const stat = fs.statSync(resolved);
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LOGO_BYTES) return null;
-    const base64 = fs.readFileSync(resolved).toString('base64');
-    return `data:${mime};base64,${base64}`;
+    stat = fs.statSync(resolved);
   } catch {
-    return null;
+    return { ok: false, warning: null };
+  }
+  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LOGO_BYTES) {
+    return { ok: false, warning: null };
+  }
+
+  if (ext === '.svg') {
+    try {
+      const svgRaw = fs.readFileSync(resolved, 'utf-8').trim();
+      if (!/<svg[\s>]/i.test(svgRaw)) {
+        return { ok: false, warning: 'ไฟล์โลโก้ SVG ไม่ถูกต้อง (ข้ามโลโก้)' };
+      }
+      // Strip script tags defensively before feeding into svg-to-pdfkit
+      const safeSvg = svgRaw.replace(/<script[\s\S]*?<\/script>/gi, '');
+      return { ok: true, kind: 'svg', svgText: safeSvg, warning: null };
+    } catch {
+      return { ok: false, warning: 'ไม่สามารถอ่านไฟล์โลโก้ SVG ได้ (ข้ามโลโก้)' };
+    }
+  }
+
+  const mime = ALLOWED_RASTER_LOGO_MIMES[ext];
+  if (!mime) {
+    return { ok: false, warning: null };
+  }
+
+  try {
+    const base64 = fs.readFileSync(resolved).toString('base64');
+    return { ok: true, kind: 'image', dataUrl: `data:${mime};base64,${base64}`, warning: null };
+  } catch {
+    return { ok: false, warning: null };
   }
 }
 
@@ -374,46 +245,707 @@ function formatDurationHuman(seconds) {
   return `${secs} วินาที`;
 }
 
-function priorityBadgeClass(priority) {
+function priorityStyle(priority) {
   const p = String(priority || '').trim().toLowerCase();
-  if (p === 'high' || p === 'urgent' || p === 'p0' || p === 'p1' || p === 'สูง') return 'high';
-  if (p === 'low' || p === 'p3' || p === 'ต่ำ') return 'low';
-  return 'normal';
+  if (p === 'high' || p === 'urgent' || p === 'p0' || p === 'p1' || p === 'สูง') {
+    return { bg: '#fee2e2', color: '#991b1b', border: '#fecaca' };
+  }
+  if (p === 'low' || p === 'p3' || p === 'ต่ำ') {
+    return { bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' };
+  }
+  return { bg: '#e0f2fe', color: '#075985', border: '#bae6fd' };
 }
 
-function tagLabel(tag) {
+function tagStyle(tag) {
   const map = {
-    decision: 'มติ',
-    action: 'งาน',
-    question: 'คำถาม',
-    requirement: 'Requirement',
-    note: 'โน้ต',
+    decision: { label: 'มติ', bg: '#dcfce7', color: '#166534' },
+    action: { label: 'งาน', bg: '#fef3c7', color: '#92400e' },
+    question: { label: 'คำถาม', bg: '#ede9fe', color: '#5b21b6' },
+    requirement: { label: 'Requirement', bg: '#dbeafe', color: '#1e40af' },
+    note: { label: 'โน้ต', bg: '#f1f5f9', color: '#334155' },
   };
-  return map[tag] || tag || 'โน้ต';
+  return map[tag] || { label: tag || 'โน้ต', bg: '#f1f5f9', color: '#334155' };
 }
 
-function escapeCssString(str) {
-  return String(str ?? '')
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r?\n/g, ' ');
+function truncateText(text, maxLen = 68) {
+  const s = String(text || '').trim();
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-export function buildReportHtml({
+/**
+ * Parse inline Markdown syntax into an array of pdfmake styled text runs.
+ * Supports: `code`, [label](https://...), **bold**, __bold__, *italic*, and [MM:SS] timestamp pills.
+ */
+export function parseInlineMarkdownRuns(raw, baseStyle = {}) {
+  const text = sanitizePdfText(raw);
+  if (!text) return [''];
+
+  const tokenRegex =
+    /`([^`\n]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(?<!\*)\*([^*\n]+)\*(?!\*)|\[(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?)\]/g;
+
+  const runs = [];
+  let lastIndex = 0;
+  let match;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      const plain = text.slice(lastIndex, match.index);
+      runs.push({ ...baseStyle, text: segmentThaiText(plain) });
+    }
+
+    if (match[1] !== undefined) {
+      // Inline code
+      const code = match[1];
+      const ascii = isAsciiOnly(code);
+      runs.push({
+        ...baseStyle,
+        text: ` ${ascii ? code : segmentThaiText(code, { preserveShort: true })} `,
+        font: ascii ? FONT_MONO : FONT_MAIN,
+        fontSize: Math.max(8, (baseStyle.fontSize || 9.5) - 1),
+        color: COLOR_SLATE_900,
+        background: COLOR_SLATE_100,
+      });
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      // Link
+      runs.push({
+        ...baseStyle,
+        text: segmentThaiText(match[2]),
+        link: match[3],
+        color: COLOR_LINK,
+        decoration: 'underline',
+      });
+    } else if (match[4] !== undefined || match[5] !== undefined) {
+      // Bold
+      const boldText = match[4] ?? match[5];
+      runs.push({
+        ...baseStyle,
+        text: segmentThaiText(boldText),
+        bold: true,
+        color: baseStyle.color || COLOR_SLATE_900,
+      });
+    } else if (match[6] !== undefined) {
+      // Italic (IBM Plex Sans Thai has no dedicated italic cut; render with subtle emphasis color)
+      runs.push({
+        ...baseStyle,
+        text: segmentThaiText(match[6]),
+        italics: true,
+        color: COLOR_SLATE_700,
+      });
+    } else if (match[7] !== undefined) {
+      // Timestamp pill [04:12]
+      const ts = match[7].replace(/–/g, '-');
+      runs.push({
+        ...baseStyle,
+        text: ` ${ts} `,
+        font: FONT_MONO,
+        fontSize: 8,
+        color: COLOR_SLATE_700,
+        background: COLOR_SLATE_100,
+      });
+    }
+
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    runs.push({ ...baseStyle, text: segmentThaiText(text.slice(lastIndex)) });
+  }
+
+  return runs.length > 0 ? runs : [{ ...baseStyle, text: segmentThaiText(text) }];
+}
+
+function isTableDivider(line) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+}
+
+function parseTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function buildCheckboxCanvas(checked) {
+  if (checked) {
+    return {
+      width: 11,
+      margin: [0, 2, 0, 0],
+      canvas: [
+        { type: 'rect', x: 0, y: 0, w: 9.5, h: 9.5, r: 2, color: COLOR_SLATE_900 },
+        {
+          type: 'polyline',
+          lineWidth: 1.35,
+          lineColor: '#ffffff',
+          lineCap: 'round',
+          points: [
+            { x: 2.2, y: 5.0 },
+            { x: 4.1, y: 7.0 },
+            { x: 7.5, y: 2.8 },
+          ],
+        },
+      ],
+    };
+  }
+  return {
+    width: 11,
+    margin: [0, 2, 0, 0],
+    canvas: [
+      {
+        type: 'rect',
+        x: 0.5,
+        y: 0.5,
+        w: 8.5,
+        h: 8.5,
+        r: 2,
+        lineWidth: 1,
+        lineColor: COLOR_SLATE_400,
+      },
+    ],
+  };
+}
+
+function buildSectionHeading(eyebrow, title) {
+  return {
+    margin: [0, 12, 0, 8],
+    unbreakable: true,
+    stack: [
+      {
+        text: eyebrow,
+        font: FONT_SEMI,
+        fontSize: 7,
+        characterSpacing: 0.8,
+        color: COLOR_SLATE_500,
+        margin: [0, 0, 0, 1],
+      },
+      {
+        text: segmentThaiText(title),
+        fontSize: 12,
+        bold: true,
+        color: COLOR_SLATE_900,
+        margin: [0, 0, 0, 4],
+      },
+      {
+        canvas: [
+          {
+            type: 'line',
+            x1: 0,
+            y1: 0,
+            x2: 511,
+            y2: 0,
+            lineWidth: 1.2,
+            lineColor: COLOR_SLATE_200,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function buildPillBadge(text, { bg, color, border, font = FONT_SEMI, fontSize = 7.5 } = {}) {
+  const safeText = isAsciiOnly(text) ? String(text) : segmentThaiText(text, { preserveShort: true });
+  return {
+    table: {
+      widths: ['auto'],
+      body: [
+        [
+          {
+            text: safeText,
+            font,
+            fontSize,
+            bold: font !== FONT_MONO,
+            color: color || COLOR_SLATE_700,
+            fillColor: bg || COLOR_SLATE_100,
+            alignment: 'center',
+            noWrap: true,
+          },
+        ],
+      ],
+    },
+    layout: {
+      hLineWidth: () => (border ? 0.6 : 0),
+      vLineWidth: () => (border ? 0.6 : 0),
+      hLineColor: () => border || bg || COLOR_SLATE_200,
+      vLineColor: () => border || bg || COLOR_SLATE_200,
+      paddingLeft: () => 5,
+      paddingRight: () => 5,
+      paddingTop: () => 1.5,
+      paddingBottom: () => 1.5,
+    },
+  };
+}
+
+function buildGfmTableNode(headers, rows) {
+  const colCount = Math.max(1, headers.length);
+  const widths = Array.from({ length: colCount }, () => '*');
+
+  const headerRow = headers.map((h) => ({
+    text: parseInlineMarkdownRuns(h, { fontSize: 8.5, bold: true, color: COLOR_SLATE_900 }),
+    fillColor: COLOR_SLATE_100,
+  }));
+
+  const bodyRows = rows.map((row, rowIdx) =>
+    headers.map((_, colIdx) => ({
+      text: parseInlineMarkdownRuns(row[colIdx] || '', { fontSize: 8.8, color: COLOR_SLATE_800 }),
+      fillColor: rowIdx % 2 === 1 ? COLOR_SLATE_50 : '#ffffff',
+    }))
+  );
+
+  return {
+    margin: [0, 4, 0, 10],
+    table: {
+      headerRows: 1,
+      dontBreakRows: true,
+      widths,
+      body: [headerRow, ...bodyRows],
+    },
+    layout: {
+      hLineWidth: (i) => (i === 0 || i === 1 ? 0.8 : 0.5),
+      vLineWidth: () => 0.5,
+      hLineColor: (i) => (i <= 1 ? COLOR_SLATE_300 : COLOR_SLATE_200),
+      vLineColor: () => COLOR_SLATE_200,
+      paddingLeft: () => 6,
+      paddingRight: () => 6,
+      paddingTop: () => 5,
+      paddingBottom: () => 5,
+    },
+  };
+}
+
+/**
+ * Convert GFM Markdown content into an array of pdfmake content nodes.
+ */
+export function markdownToPdfNodes(markdown, { stripFirstH1 = false } = {}) {
+  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  let strippedH1 = false;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith('```')) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(sanitizePdfText(lines[i]));
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const codeBody = codeLines.join('\n') || ' ';
+      const ascii = isAsciiOnly(codeBody);
+      out.push({
+        margin: [0, 4, 0, 8],
+        unbreakable: codeLines.length <= 24,
+        table: {
+          widths: ['*'],
+          body: [
+            [
+              {
+                text: ascii ? codeBody : segmentThaiText(codeBody),
+                font: ascii ? FONT_MONO : FONT_MAIN,
+                fontSize: 8.2,
+                lineHeight: 1.35,
+                color: COLOR_SLATE_900,
+                fillColor: COLOR_SLATE_50,
+              },
+            ],
+          ],
+        },
+        layout: {
+          hLineWidth: () => 0.6,
+          vLineWidth: () => 0.6,
+          hLineColor: () => COLOR_SLATE_200,
+          vLineColor: () => COLOR_SLATE_200,
+          paddingLeft: () => 9,
+          paddingRight: () => 9,
+          paddingTop: () => 7,
+          paddingBottom: () => 7,
+        },
+      });
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      out.push({
+        margin: [0, 8, 0, 8],
+        canvas: [
+          {
+            type: 'line',
+            x1: 0,
+            y1: 0,
+            x2: 511,
+            y2: 0,
+            lineWidth: 0.75,
+            lineColor: COLOR_SLATE_200,
+          },
+        ],
+      });
+      i += 1;
+      continue;
+    }
+
+    // Headings
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const content = headingMatch[2].trim();
+      if (stripFirstH1 && !strippedH1 && level === 1) {
+        strippedH1 = true;
+        i += 1;
+        continue;
+      }
+      const visualLevel = Math.min(4, level + 1);
+      if (visualLevel === 2) {
+        out.push({
+          margin: [0, 10, 0, 5],
+          unbreakable: true,
+          stack: [
+            {
+              text: parseInlineMarkdownRuns(content, {
+                fontSize: 11.2,
+                bold: true,
+                color: COLOR_SLATE_900,
+              }),
+              margin: [0, 0, 0, 3],
+            },
+            {
+              canvas: [
+                {
+                  type: 'line',
+                  x1: 0,
+                  y1: 0,
+                  x2: 511,
+                  y2: 0,
+                  lineWidth: 0.6,
+                  lineColor: COLOR_SLATE_200,
+                },
+              ],
+            },
+          ],
+        });
+      } else if (visualLevel === 3) {
+        out.push({
+          text: parseInlineMarkdownRuns(content, {
+            fontSize: 10.2,
+            bold: true,
+            color: COLOR_SLATE_800,
+          }),
+          margin: [0, 8, 0, 3],
+        });
+      } else {
+        out.push({
+          text: parseInlineMarkdownRuns(content, {
+            fontSize: 9.5,
+            bold: true,
+            color: COLOR_SLATE_700,
+          }),
+          margin: [0, 6, 0, 2],
+        });
+      }
+      i += 1;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
+      const headers = parseTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(parseTableRow(lines[i]));
+        i += 1;
+      }
+      out.push(buildGfmTableNode(headers, rows));
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith('>')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      const quoteStack = quoteLines.map((ql, idx) => ({
+        text: parseInlineMarkdownRuns(ql, { fontSize: 9.2, color: COLOR_SLATE_700 }),
+        margin: [0, 0, 0, idx === quoteLines.length - 1 ? 0 : 2],
+      }));
+      out.push({
+        margin: [0, 4, 0, 8],
+        table: {
+          widths: ['*'],
+          body: [[{ stack: quoteStack, fillColor: COLOR_SLATE_50 }]],
+        },
+        layout: {
+          hLineWidth: () => 0,
+          vLineWidth: (idx) => (idx === 0 ? 2.5 : 0),
+          vLineColor: () => COLOR_SLATE_900,
+          paddingLeft: () => 10,
+          paddingRight: () => 10,
+          paddingTop: () => 6,
+          paddingBottom: () => 6,
+        },
+      });
+      continue;
+    }
+
+    // Unordered list (including task checkboxes)
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const rawItem = lines[i].replace(/^\s*[-*+]\s+/, '');
+        const checkMatch = rawItem.match(/^\[( |x|X)\]\s+(.*)$/);
+        if (checkMatch) {
+          const checked = checkMatch[1].toLowerCase() === 'x';
+          items.push({
+            margin: [4, 0, 0, 3],
+            columns: [
+              buildCheckboxCanvas(checked),
+              {
+                width: '*',
+                text: parseInlineMarkdownRuns(checkMatch[2], { fontSize: 9.5, color: COLOR_SLATE_800 }),
+              },
+            ],
+            columnGap: 5,
+          });
+        } else {
+          items.push({
+            margin: [4, 0, 0, 3],
+            columns: [
+              { width: 10, text: '•', bold: true, color: COLOR_SLATE_500, fontSize: 9.5 },
+              {
+                width: '*',
+                text: parseInlineMarkdownRuns(rawItem, { fontSize: 9.5, color: COLOR_SLATE_800 }),
+              },
+            ],
+            columnGap: 3,
+          });
+        }
+        i += 1;
+      }
+      out.push({ stack: items, margin: [0, 2, 0, 6] });
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      let itemNum = 1;
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const numMatch = lines[i].match(/^\s*(\d+)\.\s+(.*)$/);
+        const label = numMatch ? `${numMatch[1]}.` : `${itemNum}.`;
+        const body = numMatch ? numMatch[2] : lines[i].replace(/^\s*\d+\.\s+/, '');
+        items.push({
+          margin: [4, 0, 0, 3],
+          columns: [
+            { width: 18, text: label, font: FONT_SEMI, color: COLOR_SLATE_600, fontSize: 9.2 },
+            {
+              width: '*',
+              text: parseInlineMarkdownRuns(body, { fontSize: 9.5, color: COLOR_SLATE_800 }),
+            },
+          ],
+          columnGap: 3,
+        });
+        itemNum += 1;
+        i += 1;
+      }
+      out.push({ stack: items, margin: [0, 2, 0, 6] });
+      continue;
+    }
+
+    // Paragraph
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|([-*_])\2{2,}$)/.test(lines[i].trim()) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i].trim());
+      i += 1;
+    }
+
+    if (paraLines.length > 0) {
+      const paraRuns = [];
+      paraLines.forEach((pLine, idx) => {
+        if (idx > 0) paraRuns.push('\n');
+        paraRuns.push(...parseInlineMarkdownRuns(pLine, { fontSize: 9.5, color: COLOR_SLATE_800 }));
+      });
+      out.push({ text: paraRuns, margin: [0, 0, 0, 6] });
+    } else {
+      i += 1;
+    }
+  }
+
+  return out;
+}
+
+function buildDecisionCircleBadge(num) {
+  return {
+    width: 18,
+    margin: [0, 1, 0, 0],
+    stack: [
+      {
+        canvas: [{ type: 'ellipse', x: 8, y: 8, r1: 8, r2: 8, color: COLOR_SLATE_900 }],
+      },
+      {
+        text: String(num),
+        font: FONT_SEMI,
+        fontSize: 7.5,
+        bold: true,
+        color: '#ffffff',
+        alignment: 'center',
+        margin: [0, -13.5, 2, 0],
+      },
+    ],
+  };
+}
+
+function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsText, logoAsset }) {
+  const brandLeftCols = [];
+  if (logoAsset?.ok && logoAsset.kind === 'image') {
+    brandLeftCols.push({
+      image: logoAsset.dataUrl,
+      fit: [108, 22],
+      width: 'auto',
+      margin: [0, 0, 8, 0],
+    });
+  } else if (logoAsset?.ok && logoAsset.kind === 'svg') {
+    brandLeftCols.push({
+      svg: logoAsset.svgText,
+      fit: [108, 22],
+      width: 'auto',
+      margin: [0, 0, 8, 0],
+    });
+  }
+  brandLeftCols.push({
+    text: segmentThaiText((orgName || 'Along Meeting · Meeting Report').toUpperCase()),
+    font: FONT_SEMI,
+    fontSize: 8.2,
+    bold: true,
+    characterSpacing: 0.4,
+    color: COLOR_SLATE_700,
+    margin: [0, logoAsset?.ok ? 4 : 1, 0, 0],
+  });
+
+  const metaCell = (label, value) => ({
+    stack: [
+      {
+        text: segmentThaiText(label),
+        font: FONT_SEMI,
+        fontSize: 7,
+        color: COLOR_SLATE_500,
+        margin: [0, 0, 0, 1],
+      },
+      {
+        text: segmentThaiText(value),
+        fontSize: 8.6,
+        color: COLOR_SLATE_800,
+      },
+    ],
+  });
+
+  return {
+    margin: [0, 0, 0, 12],
+    unbreakable: true,
+    table: {
+      widths: ['*'],
+      body: [
+        [
+          {
+            fillColor: COLOR_SLATE_50,
+            stack: [
+              {
+                columns: [
+                  { width: '*', columns: brandLeftCols },
+                  {
+                    width: 'auto',
+                    ...buildPillBadge(templateShortLabel, {
+                      bg: COLOR_SLATE_900,
+                      color: '#ffffff',
+                      fontSize: 7.5,
+                    }),
+                  },
+                ],
+                margin: [0, 0, 0, 8],
+              },
+              {
+                text: segmentThaiText(meeting.title || 'Untitled Meeting'),
+                fontSize: 16.5,
+                bold: true,
+                lineHeight: 1.24,
+                color: COLOR_SLATE_900,
+                margin: [0, 0, 0, 9],
+              },
+              {
+                canvas: [
+                  {
+                    type: 'line',
+                    x1: 0,
+                    y1: 0,
+                    x2: 481,
+                    y2: 0,
+                    lineWidth: 0.75,
+                    lineColor: COLOR_SLATE_200,
+                  },
+                ],
+                margin: [0, 0, 0, 8],
+              },
+              {
+                columns: [
+                  metaCell('วันที่ประชุม', formatThaiDateTime(meeting.createdAt)),
+                  metaCell('ระยะเวลา', formatDurationHuman(meeting.durationSec)),
+                  metaCell('อัปเดตสรุปล่าสุด', formatThaiDateTime(meeting.summaryUpdatedAt || meeting.updatedAt)),
+                ],
+                columnGap: 10,
+                margin: [0, 0, 0, 7],
+              },
+              metaCell('ผู้เข้าร่วม / Speaker Map', participantsText),
+            ],
+          },
+        ],
+      ],
+    },
+    layout: {
+      hLineWidth: (idx) => (idx === 0 ? 3.2 : 0.8),
+      vLineWidth: () => 0.8,
+      hLineColor: (idx) => (idx === 0 ? COLOR_SLATE_900 : COLOR_SLATE_200),
+      vLineColor: () => COLOR_SLATE_200,
+      paddingLeft: () => 15,
+      paddingRight: () => 15,
+      paddingTop: () => 12,
+      paddingBottom: () => 12,
+    },
+  };
+}
+
+/**
+ * Build a complete pdfmake Executive A4 document definition for a meeting report.
+ */
+export function buildReportDocDefinition({
   meeting,
   branding = {},
   includeTranscript = false,
+  logoAsset = null,
 } = {}) {
   const templateInfo =
     MEETING_TEMPLATES.find((t) => t.id === meeting.template) || MEETING_TEMPLATES[0];
   const templateShortLabel = templateInfo ? templateInfo.label.split(' (')[0] : meeting.template;
   const orgName = String(branding?.pdfOrgName || '').trim();
   const footerText = String(branding?.pdfFooterText || '').trim();
-  const logoDataUrl = loadLogoDataUrl(branding?.pdfLogoPath || '');
 
   const speakersMap = meeting.speakers || {};
-  const segmentsForSpeakers = Array.isArray(meeting.transcriptSegments) ? meeting.transcriptSegments : [];
-  const usedSpeakerKeys = new Set(segmentsForSpeakers.map((s) => s.speakerKey).filter(Boolean));
+  const segments = Array.isArray(meeting.transcriptSegments) ? meeting.transcriptSegments : [];
+  const usedSpeakerKeys = new Set(segments.map((s) => s.speakerKey).filter(Boolean));
   const speakerKeysToShow = usedSpeakerKeys.size > 0 ? [...usedSpeakerKeys] : Object.keys(speakersMap);
   const participantLabels = [
     ...new Set(
@@ -424,717 +956,341 @@ export function buildReportHtml({
   ];
   const participantsText = participantLabels.length > 0 ? participantLabels.join(', ') : '—';
 
-  const summaryHtml = markdownToHtml(meeting.summaryMarkdown || '', { stripFirstH1: true });
+  const summaryNodes = markdownToPdfNodes(meeting.summaryMarkdown || '', { stripFirstH1: true });
   const decisions = Array.isArray(meeting.decisions) ? meeting.decisions.filter(Boolean) : [];
   const actionItems = Array.isArray(meeting.actionItems) ? meeting.actionItems : [];
   const bookmarks = Array.isArray(meeting.bookmarks) ? meeting.bookmarks : [];
-  const segments = Array.isArray(meeting.transcriptSegments) ? meeting.transcriptSegments : [];
 
-  const headerLeftCss = escapeCssString(orgName || 'Along Meeting');
-  const headerRightCss = escapeCssString(meeting.title || 'Meeting Report');
-  const footerLeftCss = escapeCssString(
-    footerText || `สร้างเมื่อ ${formatThaiDateTime(new Date().toISOString())}`
+  const headerLeft = segmentThaiText(truncateText(orgName || 'Along Meeting', 42));
+  const headerRight = segmentThaiText(truncateText(meeting.title || 'Meeting Report', 54));
+  const footerLeft = segmentThaiText(
+    truncateText(footerText || `สร้างเมื่อ ${formatThaiDateTime(new Date().toISOString())}`, 72)
   );
 
-  const fontFaceCss = buildLocalFontFaceCss();
+  const content = [];
 
-  const decisionsSectionHtml =
-    decisions.length > 0
-      ? `
-      <section class="report-section">
-        <div class="section-head">
-          <span class="section-eyebrow">KEY DECISIONS</span>
-          <h2>มติที่ประชุม (${decisions.length})</h2>
-        </div>
-        <div class="decisions-list">
-          ${decisions
-            .map(
-              (d, idx) => `
-            <div class="decision-card">
-              <span class="decision-num">${idx + 1}</span>
-              <div class="decision-body">${renderInlineMarkdown(d)}</div>
-            </div>`
-            )
-            .join('')}
-        </div>
-      </section>`
-      : '';
+  // Executive Header Card
+  content.push(
+    buildHeaderCard({
+      meeting,
+      orgName,
+      templateShortLabel,
+      participantsText,
+      logoAsset,
+    })
+  );
 
-  const actionItemsSectionHtml =
-    actionItems.length > 0
-      ? `
-      <section class="report-section">
-        <div class="section-head">
-          <span class="section-eyebrow">ACTION ITEMS</span>
-          <h2>รายการงานติดตาม (${actionItems.length})</h2>
-        </div>
-        <div class="table-wrap">
-          <table class="actions-table">
-            <thead>
-              <tr>
-                <th style="width: 34px">#</th>
-                <th>งานที่ต้องดำเนินการ (Task)</th>
-                <th style="width: 130px">ผู้รับผิดชอบ</th>
-                <th style="width: 100px">กำหนดส่ง</th>
-                <th style="width: 82px">ความสำคัญ</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${actionItems
-                .map((item, idx) => {
-                  const pClass = priorityBadgeClass(item.priority);
-                  const priorityHtml = item.priority
-                    ? `<span class="badge badge-${pClass}">${escapeHtml(item.priority)}</span>`
-                    : '<span class="muted">—</span>';
-                  return `
-                <tr>
-                  <td class="num-col">${idx + 1}</td>
-                  <td class="task-col">${renderInlineMarkdown(item.title)}</td>
-                  <td>${escapeHtml(item.owner || 'TBD')}</td>
-                  <td class="mono">${escapeHtml(item.dueDate || 'TBD')}</td>
-                  <td>${priorityHtml}</td>
-                </tr>`;
-                })
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      </section>`
-      : '';
+  // Summary Section
+  content.push(buildSectionHeading('MEETING SUMMARY', 'สรุปเนื้อหาการประชุม'));
+  if (summaryNodes.length > 0) {
+    content.push(...summaryNodes);
+  } else {
+    content.push({ text: segmentThaiText('ไม่มีเนื้อหาสรุป'), color: COLOR_SLATE_400, margin: [0, 0, 0, 8] });
+  }
 
-  const bookmarksSectionHtml =
-    bookmarks.length > 0
-      ? `
-      <section class="report-section">
-        <div class="section-head">
-          <span class="section-eyebrow">BOOKMARKS & LIVE NOTES</span>
-          <h2>โน้ตสำคัญระหว่างประชุม (${bookmarks.length})</h2>
-        </div>
-        <div class="bookmarks-list">
-          ${bookmarks
-            .map(
-              (bm) => `
-            <div class="bookmark-row">
-              <span class="ts-pill">${escapeHtml(bm.timestamp || formatTimestamp(bm.timeSec))}</span>
-              <span class="tag-pill tag-${escapeHtml(bm.tag || 'note')}">${escapeHtml(tagLabel(bm.tag))}</span>
-              <span class="bookmark-text">${renderInlineMarkdown(bm.text)}</span>
-            </div>`
-            )
-            .join('')}
-        </div>
-      </section>`
-      : '';
+  // Key Decisions Section
+  if (decisions.length > 0) {
+    content.push(buildSectionHeading('KEY DECISIONS', `มติที่ประชุม (${decisions.length})`));
+    decisions.forEach((decision, idx) => {
+      content.push({
+        margin: [0, 0, 0, 5],
+        unbreakable: true,
+        table: {
+          widths: ['*'],
+          body: [
+            [
+              {
+                fillColor: COLOR_SLATE_50,
+                columns: [
+                  buildDecisionCircleBadge(idx + 1),
+                  {
+                    width: '*',
+                    text: parseInlineMarkdownRuns(decision, { fontSize: 9.3, color: COLOR_SLATE_900 }),
+                  },
+                ],
+                columnGap: 8,
+              },
+            ],
+          ],
+        },
+        layout: {
+          hLineWidth: () => 0.6,
+          vLineWidth: (colIdx) => (colIdx === 0 ? 2.5 : 0.6),
+          hLineColor: () => COLOR_SLATE_200,
+          vLineColor: (colIdx) => (colIdx === 0 ? COLOR_SLATE_900 : COLOR_SLATE_200),
+          paddingLeft: () => 9,
+          paddingRight: () => 10,
+          paddingTop: () => 7,
+          paddingBottom: () => 7,
+        },
+      });
+    });
+  }
 
-  let transcriptSectionHtml = '';
+  // Action Items Section
+  if (actionItems.length > 0) {
+    content.push(buildSectionHeading('ACTION ITEMS', `รายการงานติดตาม (${actionItems.length})`));
+    const actionBody = [
+      [
+        { text: '#', bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+        { text: segmentThaiText('งานที่ต้องดำเนินการ (Task)'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+        { text: segmentThaiText('ผู้รับผิดชอบ'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+        { text: segmentThaiText('กำหนดส่ง'), bold: true, fontSize: 8.2, fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+        { text: segmentThaiText('ความสำคัญ'), bold: true, fontSize: 8.2, alignment: 'center', fillColor: COLOR_SLATE_100, color: COLOR_SLATE_900 },
+      ],
+      ...actionItems.map((item, idx) => {
+        const rowBg = idx % 2 === 1 ? COLOR_SLATE_50 : '#ffffff';
+        const dueRaw = sanitizePdfText(item.dueDate || 'TBD');
+        const dueAscii = isAsciiOnly(dueRaw);
+        let priorityCell;
+        if (item.priority) {
+          const ps = priorityStyle(item.priority);
+          priorityCell = {
+            fillColor: rowBg,
+            columns: [
+              { width: '*', text: '' },
+              {
+                width: 'auto',
+                ...buildPillBadge(String(item.priority).toUpperCase(), {
+                  bg: ps.bg,
+                  color: ps.color,
+                  border: ps.border,
+                  fontSize: 7.2,
+                }),
+              },
+              { width: '*', text: '' },
+            ],
+          };
+        } else {
+          priorityCell = { text: '—', alignment: 'center', color: COLOR_SLATE_400, fillColor: rowBg };
+        }
+
+        return [
+          { text: String(idx + 1), alignment: 'center', font: FONT_SEMI, fontSize: 8.5, color: COLOR_SLATE_500, fillColor: rowBg },
+          { text: parseInlineMarkdownRuns(item.title || '', { fontSize: 8.8, color: COLOR_SLATE_900 }), fillColor: rowBg },
+          { text: segmentThaiText(item.owner || 'TBD'), fontSize: 8.6, color: COLOR_SLATE_800, fillColor: rowBg },
+          {
+            text: dueAscii ? dueRaw : segmentThaiText(dueRaw),
+            font: dueAscii ? FONT_MONO : FONT_MAIN,
+            fontSize: 8.2,
+            color: COLOR_SLATE_700,
+            fillColor: rowBg,
+          },
+          priorityCell,
+        ];
+      }),
+    ];
+
+    content.push({
+      margin: [0, 2, 0, 10],
+      table: {
+        headerRows: 1,
+        dontBreakRows: true,
+        widths: [24, '*', 90, 66, 56],
+        body: actionBody,
+      },
+      layout: {
+        hLineWidth: (idx) => (idx === 0 || idx === 1 ? 0.8 : 0.5),
+        vLineWidth: () => 0.5,
+        hLineColor: (idx) => (idx <= 1 ? COLOR_SLATE_300 : COLOR_SLATE_200),
+        vLineColor: () => COLOR_SLATE_200,
+        paddingLeft: () => 6,
+        paddingRight: () => 6,
+        paddingTop: () => 5.5,
+        paddingBottom: () => 5.5,
+      },
+    });
+  }
+
+  // Bookmarks Section
+  if (bookmarks.length > 0) {
+    content.push(buildSectionHeading('BOOKMARKS & LIVE NOTES', `โน้ตสำคัญระหว่างประชุม (${bookmarks.length})`));
+    const bookmarkRows = bookmarks.map((bm) => {
+      const ts = sanitizePdfText(bm.timestamp || formatTimestamp(bm.timeSec));
+      const tsAscii = isAsciiOnly(ts);
+      const tStyle = tagStyle(bm.tag);
+      return [
+        {
+          stack: [
+            buildPillBadge(ts, {
+              bg: COLOR_SLATE_100,
+              color: COLOR_SLATE_700,
+              border: COLOR_SLATE_200,
+              font: tsAscii ? FONT_MONO : FONT_MAIN,
+              fontSize: 7.5,
+            }),
+          ],
+        },
+        {
+          stack: [
+            buildPillBadge(tStyle.label, {
+              bg: tStyle.bg,
+              color: tStyle.color,
+              fontSize: 7.3,
+            }),
+          ],
+        },
+        {
+          text: parseInlineMarkdownRuns(bm.text || '', { fontSize: 8.9, color: COLOR_SLATE_800 }),
+          margin: [0, 1, 0, 0],
+        },
+      ];
+    });
+
+    content.push({
+      margin: [0, 2, 0, 10],
+      table: {
+        dontBreakRows: true,
+        widths: [54, 58, '*'],
+        body: bookmarkRows,
+      },
+      layout: {
+        hLineWidth: (idx, node) => (idx === 0 || idx === node.table.body.length ? 0 : 0.5),
+        vLineWidth: () => 0,
+        hLineColor: () => COLOR_SLATE_100,
+        paddingLeft: () => 3,
+        paddingRight: () => 4,
+        paddingTop: () => 4.5,
+        paddingBottom: () => 4.5,
+      },
+    });
+  }
+
+  // Optional Appendix: Full Transcript
   if (includeTranscript && (segments.length > 0 || (meeting.transcriptMarkdown && meeting.transcriptMarkdown.trim()))) {
+    const appendixHeading = buildSectionHeading(
+      'APPENDIX · FULL TRANSCRIPT',
+      segments.length > 0 ? `บทสนทนาฉบับเต็ม (${segments.length} ช่วง)` : 'บทสนทนาฉบับเต็ม'
+    );
+    appendixHeading.pageBreak = 'before';
+    appendixHeading.margin = [0, 0, 0, 8];
+    content.push(appendixHeading);
+
     if (segments.length > 0) {
-      transcriptSectionHtml = `
-      <section class="report-section appendix-section">
-        <div class="section-head">
-          <span class="section-eyebrow">APPENDIX · FULL TRANSCRIPT</span>
-          <h2>บทสนทนาฉบับเต็ม (${segments.length} ช่วง)</h2>
-        </div>
-        <div class="transcript-list">
-          ${segments
-            .map((seg) => {
-              const speakerLabel = speakersMap[seg.speakerKey] || seg.speakerKey || 'Speaker';
-              const ts = `${formatTimestamp(seg.startSec)} – ${formatTimestamp(seg.endSec)}`;
-              return `
-            <div class="transcript-row">
-              <div class="transcript-meta">
-                <span class="ts-pill">${escapeHtml(ts)}</span>
-                <span class="speaker-name">${escapeHtml(speakerLabel)}</span>
-              </div>
-              <div class="transcript-text">${escapeHtml(seg.text || '')}</div>
-            </div>`;
-            })
-            .join('')}
-        </div>
-      </section>`;
+      segments.forEach((seg) => {
+        const speakerLabel = speakersMap[seg.speakerKey] || seg.speakerKey || 'Speaker';
+        const ts = `${formatTimestamp(seg.startSec)} - ${formatTimestamp(seg.endSec)}`;
+        content.push({
+          margin: [0, 0, 0, 5],
+          unbreakable: true,
+          stack: [
+            {
+              columns: [
+                {
+                  width: 'auto',
+                  ...buildPillBadge(ts, {
+                    bg: COLOR_SLATE_100,
+                    color: COLOR_SLATE_700,
+                    border: COLOR_SLATE_200,
+                    font: FONT_MONO,
+                    fontSize: 7.2,
+                  }),
+                },
+                {
+                  width: '*',
+                  text: segmentThaiText(speakerLabel),
+                  font: FONT_SEMI,
+                  fontSize: 8.4,
+                  bold: true,
+                  color: COLOR_SLATE_900,
+                  margin: [6, 1.5, 0, 0],
+                },
+              ],
+              margin: [0, 0, 0, 2],
+            },
+            {
+              text: segmentThaiText(seg.text || ''),
+              fontSize: 8.8,
+              color: COLOR_SLATE_700,
+              margin: [2, 0, 0, 4],
+            },
+            {
+              canvas: [
+                {
+                  type: 'line',
+                  x1: 0,
+                  y1: 0,
+                  x2: 511,
+                  y2: 0,
+                  lineWidth: 0.45,
+                  lineColor: COLOR_SLATE_100,
+                },
+              ],
+            },
+          ],
+        });
+      });
     } else {
-      transcriptSectionHtml = `
-      <section class="report-section appendix-section">
-        <div class="section-head">
-          <span class="section-eyebrow">APPENDIX · FULL TRANSCRIPT</span>
-          <h2>บทสนทนาฉบับเต็ม</h2>
-        </div>
-        <div class="prose">${markdownToHtml(meeting.transcriptMarkdown, { stripFirstH1: true })}</div>
-      </section>`;
+      content.push(...markdownToPdfNodes(meeting.transcriptMarkdown, { stripFirstH1: true }));
     }
   }
 
-  return `<!DOCTYPE html>
-<html lang="th">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>${escapeHtml(meeting.title)} — Meeting Report</title>
-<style>
-${fontFaceCss}
-
-@page {
-  size: A4 portrait;
-  margin: 18mm 16mm 20mm 16mm;
-  @top-left {
-    content: "${headerLeftCss}";
-    font-family: 'Inter', 'IBM Plex Sans Thai', -apple-system, sans-serif;
-    font-size: 8pt;
-    color: #64748b;
-  }
-  @top-right {
-    content: "${headerRightCss}";
-    font-family: 'IBM Plex Sans Thai', 'Inter', -apple-system, sans-serif;
-    font-size: 8pt;
-    color: #64748b;
-  }
-  @bottom-left {
-    content: "${footerLeftCss}";
-    font-family: 'IBM Plex Sans Thai', 'Inter', -apple-system, sans-serif;
-    font-size: 8pt;
-    color: #64748b;
-  }
-  @bottom-right {
-    content: "หน้า " counter(page) " / " counter(pages);
-    font-family: 'IBM Plex Sans Thai', 'Inter', -apple-system, sans-serif;
-    font-size: 8pt;
-    font-weight: 600;
-    color: #475569;
-  }
-}
-
-@page :first {
-  margin-top: 14mm;
-  @top-left { content: none; }
-  @top-right { content: none; }
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  padding: 0;
-  color: #0f172a;
-  background: #ffffff;
-  font-family: 'IBM Plex Sans Thai', 'Inter', 'Sukhumvit Set', 'Thonburi', -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 10pt;
-  line-height: 1.62;
-  -webkit-print-color-adjust: exact;
-  print-color-adjust: exact;
-}
-
-.doc-header {
-  border: 1px solid #e2e8f0;
-  border-top: 4px solid #0f172a;
-  border-radius: 10px;
-  padding: 16px 20px 14px;
-  background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
-  margin-bottom: 18px;
-}
-
-.doc-brand-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-
-.doc-brand-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.doc-logo {
-  max-height: 28px;
-  max-width: 130px;
-  object-fit: contain;
-}
-
-.doc-org-name {
-  font-size: 9pt;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #334155;
-}
-
-.doc-template-pill {
-  display: inline-block;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: #0f172a;
-  color: #ffffff;
-  font-size: 8pt;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.doc-title {
-  margin: 0 0 12px;
-  font-size: 18pt;
-  font-weight: 700;
-  line-height: 1.28;
-  color: #0f172a;
-  letter-spacing: -0.01em;
-}
-
-.meta-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 14px;
-  padding-top: 10px;
-  border-top: 1px solid #e2e8f0;
-}
-
-.meta-item {
-  min-width: 0;
-}
-
-.meta-item.span-3 {
-  grid-column: span 3;
-}
-
-.meta-label {
-  display: block;
-  font-size: 7.5pt;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #64748b;
-  margin-bottom: 1px;
-}
-
-.meta-value {
-  font-size: 9pt;
-  font-weight: 500;
-  color: #1e293b;
-  word-break: break-word;
-}
-
-.report-section {
-  margin-bottom: 18px;
-}
-
-.section-head {
-  margin-bottom: 8px;
-  padding-bottom: 5px;
-  border-bottom: 1.5px solid #e2e8f0;
-  break-after: avoid;
-  page-break-after: avoid;
-}
-
-.section-eyebrow {
-  display: block;
-  font-family: 'Inter', sans-serif;
-  font-size: 7pt;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  color: #64748b;
-  margin-bottom: 2px;
-}
-
-.section-head h2 {
-  margin: 0;
-  font-size: 12.5pt;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.prose h2 {
-  margin: 14px 0 6px;
-  font-size: 12pt;
-  font-weight: 700;
-  color: #0f172a;
-  padding-bottom: 3px;
-  border-bottom: 1px solid #e2e8f0;
-  break-after: avoid;
-  page-break-after: avoid;
-}
-
-.prose h3 {
-  margin: 12px 0 4px;
-  font-size: 10.5pt;
-  font-weight: 700;
-  color: #1e293b;
-  break-after: avoid;
-  page-break-after: avoid;
-}
-
-.prose h4 {
-  margin: 10px 0 4px;
-  font-size: 9.5pt;
-  font-weight: 700;
-  color: #334155;
-  break-after: avoid;
-}
-
-.prose p {
-  margin: 0 0 8px;
-  color: #1e293b;
-}
-
-.prose ul, .prose ol {
-  margin: 0 0 10px;
-  padding-left: 18px;
-}
-
-.prose li {
-  margin-bottom: 4px;
-  color: #1e293b;
-}
-
-.prose li.task-item {
-  list-style: none;
-  margin-left: -18px;
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-}
-
-.task-box {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 12px;
-  height: 12px;
-  margin-top: 3px;
-  border: 1.2px solid #94a3b8;
-  border-radius: 3px;
-  font-size: 8pt;
-  flex-shrink: 0;
-}
-
-.task-box.checked {
-  background: #0f172a;
-  border-color: #0f172a;
-  color: #ffffff;
-}
-
-.prose blockquote {
-  margin: 8px 0 10px;
-  padding: 8px 12px;
-  border-left: 3px solid #0f172a;
-  background: #f8fafc;
-  color: #334155;
-  border-radius: 0 6px 6px 0;
-}
-
-.prose code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 8.5pt;
-  background: #f1f5f9;
-  color: #0f172a;
-  padding: 1px 4px;
-  border-radius: 4px;
-}
-
-.prose pre {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
-  padding: 10px 12px;
-  overflow-x: auto;
-  font-size: 8.5pt;
-  line-height: 1.45;
-  break-inside: avoid;
-}
-
-.prose pre code {
-  background: transparent;
-  padding: 0;
-}
-
-.prose hr {
-  border: 0;
-  border-top: 1px solid #e2e8f0;
-  margin: 12px 0;
-}
-
-.prose a {
-  color: #1d4ed8;
-  text-decoration: underline;
-}
-
-.ts-pill {
-  display: inline-block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 8pt;
-  font-weight: 600;
-  color: #334155;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  border-radius: 4px;
-  padding: 0 5px;
-  line-height: 1.5;
-  white-space: nowrap;
-}
-
-.table-wrap {
-  margin: 8px 0 12px;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 9pt;
-}
-
-thead {
-  display: table-header-group;
-}
-
-tr {
-  break-inside: avoid;
-  page-break-inside: avoid;
-}
-
-th {
-  text-align: left;
-  background: #f1f5f9;
-  color: #0f172a;
-  font-weight: 700;
-  font-size: 8.5pt;
-  padding: 7px 9px;
-  border: 1px solid #cbd5e1;
-}
-
-td {
-  padding: 7px 9px;
-  border: 1px solid #e2e8f0;
-  vertical-align: top;
-  color: #1e293b;
-}
-
-tbody tr:nth-child(even) td {
-  background: #f8fafc;
-}
-
-.num-col {
-  text-align: center;
-  color: #64748b;
-  font-weight: 600;
-}
-
-.task-col {
-  font-weight: 500;
-}
-
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 8.5pt;
-}
-
-.muted {
-  color: #94a3b8;
-}
-
-.badge {
-  display: inline-block;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 7.5pt;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-}
-
-.badge-high {
-  background: #fee2e2;
-  color: #991b1b;
-  border: 1px solid #fecaca;
-}
-
-.badge-normal {
-  background: #e0f2fe;
-  color: #075985;
-  border: 1px solid #bae6fd;
-}
-
-.badge-low {
-  background: #f1f5f9;
-  color: #475569;
-  border: 1px solid #cbd5e1;
-}
-
-.decisions-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.decision-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 8px 11px;
-  border: 1px solid #e2e8f0;
-  border-left: 3px solid #0f172a;
-  border-radius: 6px;
-  background: #f8fafc;
-  break-inside: avoid;
-}
-
-.decision-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: #0f172a;
-  color: #ffffff;
-  font-size: 8pt;
-  font-weight: 700;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.decision-body {
-  font-size: 9.5pt;
-  color: #0f172a;
-}
-
-.bookmarks-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.bookmark-row {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  padding: 5px 8px;
-  border-bottom: 1px solid #f1f5f9;
-  break-inside: avoid;
-}
-
-.tag-pill {
-  display: inline-block;
-  font-size: 7.5pt;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #334155;
-  white-space: nowrap;
-}
-
-.tag-decision { background: #dcfce7; color: #166534; }
-.tag-action { background: #fef3c7; color: #92400e; }
-.tag-question { background: #ede9fe; color: #5b21b6; }
-.tag-requirement { background: #dbeafe; color: #1e40af; }
-
-.bookmark-text {
-  font-size: 9.2pt;
-  color: #1e293b;
-}
-
-.appendix-section {
-  break-before: page;
-  page-break-before: always;
-}
-
-.transcript-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.transcript-row {
-  padding: 5px 0;
-  border-bottom: 1px solid #f1f5f9;
-  break-inside: avoid;
-}
-
-.transcript-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 2px;
-}
-
-.speaker-name {
-  font-size: 8.5pt;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.transcript-text {
-  font-size: 9pt;
-  color: #334155;
-  padding-left: 2px;
-}
-</style>
-</head>
-<body>
-  <header class="doc-header">
-    <div class="doc-brand-row">
-      <div class="doc-brand-left">
-        ${logoDataUrl ? `<img class="doc-logo" src="${logoDataUrl}" alt="Organization Logo" />` : ''}
-        <span class="doc-org-name">${escapeHtml(orgName || 'Along Meeting · Meeting Report')}</span>
-      </div>
-      <span class="doc-template-pill">${escapeHtml(templateShortLabel)}</span>
-    </div>
-    <h1 class="doc-title">${escapeHtml(meeting.title || 'Untitled Meeting')}</h1>
-    <div class="meta-grid">
-      <div class="meta-item">
-        <span class="meta-label">วันที่ประชุม</span>
-        <span class="meta-value">${escapeHtml(formatThaiDateTime(meeting.createdAt))}</span>
-      </div>
-      <div class="meta-item">
-        <span class="meta-label">ระยะเวลา</span>
-        <span class="meta-value">${escapeHtml(formatDurationHuman(meeting.durationSec))}</span>
-      </div>
-      <div class="meta-item">
-        <span class="meta-label">อัปเดตสรุปล่าสุด</span>
-        <span class="meta-value">${escapeHtml(formatThaiDateTime(meeting.summaryUpdatedAt || meeting.updatedAt))}</span>
-      </div>
-      <div class="meta-item span-3">
-        <span class="meta-label">ผู้เข้าร่วม / Speaker Map</span>
-        <span class="meta-value">${escapeHtml(participantsText)}</span>
-      </div>
-    </div>
-  </header>
-
-  <main>
-    <section class="report-section">
-      <div class="section-head">
-        <span class="section-eyebrow">MEETING SUMMARY</span>
-        <h2>สรุปเนื้อหาการประชุม</h2>
-      </div>
-      <div class="prose">
-        ${summaryHtml || '<p class="muted">ไม่มีเนื้อหาสรุป</p>'}
-      </div>
-    </section>
-
-    ${decisionsSectionHtml}
-    ${actionItemsSectionHtml}
-    ${bookmarksSectionHtml}
-    ${transcriptSectionHtml}
-  </main>
-</body>
-</html>`;
-}
-
-function runExecFile(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(cmd, args, options, (error, stdout, stderr) => {
-      if (!error) {
-        resolve({ ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
-        return;
-      }
-      resolve({
-        ok: false,
-        stdout: String(stdout ?? ''),
-        stderr: String(stderr ?? error.message ?? ''),
-        code: error.code,
-      });
-    });
-  });
+  return {
+    pageSize: 'A4',
+    pageMargins: [42, 46, 42, 46],
+    info: {
+      title: sanitizePdfText(`${meeting.title || 'Meeting'} — Meeting Report`),
+      author: sanitizePdfText(orgName || 'Along Meeting'),
+      creator: 'Along Meeting',
+      producer: PDF_ENGINE_DISPLAY_NAME,
+    },
+    defaultStyle: {
+      font: FONT_MAIN,
+      fontSize: 9.5,
+      lineHeight: 1.32,
+      color: COLOR_SLATE_900,
+    },
+    header: (currentPage) => {
+      if (currentPage === 1) return null;
+      return {
+        margin: [42, 18, 42, 0],
+        stack: [
+          {
+            columns: [
+              { text: headerLeft, fontSize: 7.8, color: COLOR_SLATE_500 },
+              { text: headerRight, fontSize: 7.8, color: COLOR_SLATE_500, alignment: 'right' },
+            ],
+            margin: [0, 0, 0, 4],
+          },
+          {
+            canvas: [
+              { type: 'line', x1: 0, y1: 0, x2: 511, y2: 0, lineWidth: 0.5, lineColor: COLOR_SLATE_200 },
+            ],
+          },
+        ],
+      };
+    },
+    footer: (currentPage, pageCount) => ({
+      margin: [42, 10, 42, 0],
+      stack: [
+        {
+          canvas: [
+            { type: 'line', x1: 0, y1: 0, x2: 511, y2: 0, lineWidth: 0.5, lineColor: COLOR_SLATE_200 },
+          ],
+          margin: [0, 0, 0, 5],
+        },
+        {
+          columns: [
+            { text: footerLeft, fontSize: 7.8, color: COLOR_SLATE_500 },
+            {
+              text: `หน้า ${currentPage} / ${pageCount}`,
+              font: FONT_SEMI,
+              fontSize: 7.8,
+              bold: true,
+              color: COLOR_SLATE_600,
+              alignment: 'right',
+            },
+          ],
+        },
+      ],
+    }),
+    content,
+  };
+}
+
+async function defaultRenderPdf(docDefinition, outputPath) {
+  ensurePdfEngineConfigured();
+  await pdfmake.createPdf(docDefinition).write(outputPath);
 }
 
 export async function generateMeetingPdf({
@@ -1142,8 +1298,7 @@ export async function generateMeetingPdf({
   meetingId,
   branding = {},
   includeTranscript = false,
-  browserPath = '',
-  execFileFn = runExecFile,
+  renderPdfFn = defaultRenderPdf,
 } = {}) {
   const meeting = getMeeting(projectPath, meetingId, { includeContent: true });
   if (!meeting) {
@@ -1155,52 +1310,50 @@ export async function generateMeetingPdf({
 
   ensureMeetingsGitignore(projectPath);
 
-  const detectedBrowser = detectPdfBrowser(browserPath);
-  if (!detectedBrowser) {
-    const errMsg =
-      'ไม่พบเบราว์เซอร์ที่รองรับการสร้าง PDF (Google Chrome / Brave / Microsoft Edge / Chromium) ในเครื่อง';
-    recordPdfReportState(projectPath, meetingId, { error: errMsg });
-    throw new Error(errMsg);
+  const warnings = [];
+  let logoAsset = loadLogoAsset(branding?.pdfLogoPath || '');
+  if (logoAsset.warning) {
+    warnings.push(logoAsset.warning);
   }
 
-  const html = buildReportHtml({
-    meeting,
-    branding,
-    includeTranscript: Boolean(includeTranscript),
-  });
-
   const nonce = crypto.randomBytes(6).toString('hex');
-  const tmpHtmlPath = path.join(os.tmpdir(), `along-meeting-report-${nonce}.html`);
-  const tmpProfileDir = path.join(os.tmpdir(), `along-meeting-chrome-${nonce}`);
   const pdfPath = path.join(meeting.meetingDir, 'report.pdf');
   const tmpPdfPath = path.join(meeting.meetingDir, `report.${process.pid}.${nonce}.tmp.pdf`);
 
   try {
-    fs.mkdirSync(tmpProfileDir, { recursive: true });
-    fs.writeFileSync(tmpHtmlPath, html, 'utf-8');
-    const fileUrl = pathToFileURL(tmpHtmlPath).href;
-    const args = [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-extensions',
-      '--disable-crash-reporter',
-      '--no-pdf-header-footer',
-      `--user-data-dir=${tmpProfileDir}`,
-      `--print-to-pdf=${tmpPdfPath}`,
-      fileUrl,
-    ];
-
-    const res = await execFileFn(detectedBrowser, args, {
-      timeout: PDF_RENDER_TIMEOUT_MS,
-      encoding: 'utf-8',
-      maxBuffer: 10 * 1024 * 1024,
+    let docDefinition = buildReportDocDefinition({
+      meeting,
+      branding,
+      includeTranscript: Boolean(includeTranscript),
+      logoAsset,
     });
 
-    if (!res.ok || !fs.existsSync(tmpPdfPath)) {
-      const detail = res.stderr.trim() || 'Headless browser failed to render PDF.';
-      throw new Error(`ไม่สามารถสร้างไฟล์ PDF ได้: ${detail}`);
+    try {
+      await renderPdfFn(docDefinition, tmpPdfPath);
+    } catch (renderErr) {
+      // Defensive fallback: if an SVG logo fails in svg-to-pdfkit, retry cleanly without logo
+      if (logoAsset?.ok && logoAsset.kind === 'svg') {
+        try {
+          if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+        } catch {
+          // ignore
+        }
+        warnings.push('ไม่สามารถเรนเดอร์โลโก้ SVG นี้ใน PDF ได้ (ข้ามโลโก้เพื่อสร้างรายงานต่อ)');
+        logoAsset = { ok: false, warning: null };
+        docDefinition = buildReportDocDefinition({
+          meeting,
+          branding,
+          includeTranscript: Boolean(includeTranscript),
+          logoAsset,
+        });
+        await renderPdfFn(docDefinition, tmpPdfPath);
+      } else {
+        throw renderErr;
+      }
+    }
+
+    if (!fs.existsSync(tmpPdfPath)) {
+      throw new Error('ไม่สามารถสร้างไฟล์ PDF ได้');
     }
 
     const stat = fs.statSync(tmpPdfPath);
@@ -1208,7 +1361,17 @@ export async function generateMeetingPdf({
       throw new Error('ไฟล์ PDF ที่สร้างขึ้นว่างเปล่าหรือไม่สมบูรณ์');
     }
 
-    fs.renameSync(tmpPdfPath, pdfPath);
+    try {
+      fs.renameSync(tmpPdfPath, pdfPath);
+    } catch (renameErr) {
+      if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY')) {
+        throw new Error(
+          'ไม่สามารถเขียนทับ report.pdf ได้เนื่องจากไฟล์กำลังถูกเปิดอยู่ในโปรแกรมอื่น กรุณาปิดไฟล์ PDF เดิมแล้วลองใหม่อีกครั้ง'
+        );
+      }
+      throw renameErr;
+    }
+
     const updatedAt = new Date().toISOString();
     const updatedMeeting = recordPdfReportState(projectPath, meetingId, {
       updatedAt,
@@ -1221,8 +1384,9 @@ export async function generateMeetingPdf({
       sizeBytes: stat.size,
       updatedAt,
       includeTranscript: Boolean(includeTranscript),
-      browserPath: detectedBrowser,
-      browserName: getBrowserDisplayName(detectedBrowser),
+      pdfEngine: PDF_ENGINE_ID,
+      engineName: PDF_ENGINE_DISPLAY_NAME,
+      warnings,
       meeting: updatedMeeting,
     };
   } catch (err) {
@@ -1235,17 +1399,7 @@ export async function generateMeetingPdf({
     throw err;
   } finally {
     try {
-      if (fs.existsSync(tmpHtmlPath)) fs.unlinkSync(tmpHtmlPath);
-    } catch {
-      // ignore
-    }
-    try {
       if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
-    } catch {
-      // ignore
-    }
-    try {
-      if (fs.existsSync(tmpProfileDir)) fs.rmSync(tmpProfileDir, { recursive: true, force: true });
     } catch {
       // ignore
     }

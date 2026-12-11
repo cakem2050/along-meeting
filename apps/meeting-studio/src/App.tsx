@@ -85,13 +85,14 @@ function formatSourceLabel(source?: string): string {
   return source || 'Audio';
 }
 
-function resolveUrlDemoMode(): 'default' | 'recording' | 'empty' | null {
+function resolveUrlDemoMode(): 'default' | 'recording' | 'empty' | 'analyzing' | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
   const demo = params.get('demo');
   if (demo === '1' || demo === 'default') return 'default';
   if (demo === 'recording') return 'recording';
   if (demo === 'empty') return 'empty';
+  if (demo === 'analyzing') return 'analyzing';
   return null;
 }
 
@@ -168,6 +169,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   } | null>(null);
   const [highlightedSegmentSec, setHighlightedSegmentSec] = useState<number | null>(null);
   const [bgAgentJob, setBgAgentJob] = useState<BgAgentJobState | null>(null);
+  const [awaitingAgySetup, setAwaitingAgySetup] = useState(false);
   const [chunkPlayRequest, setChunkPlayRequest] = useState<ChunkPlayRequest | null>(null);
   const [activeAudioChunk, setActiveAudioChunk] = useState<ActiveAudioChunkState>({
     chunkIndex: null,
@@ -188,6 +190,8 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     chunkSeconds: 300,
     whisperBinaryPath: '',
     whisperModelPath: '',
+    agyCliPath: '',
+    agyCliModel: '',
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
     antigravityModel: 'pro',
@@ -312,11 +316,15 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         meetingId: snapshot.backgroundAgentJob.meetingId,
         label: snapshot.backgroundAgentJob.label,
         title: snapshot.backgroundAgentJob.title,
+        runner: snapshot.backgroundAgentJob.runner,
+        progressMessage: snapshot.backgroundAgentJob.progressMessage ?? null,
+        logs: snapshot.backgroundAgentJob.logs ?? [],
         baselineSummaryUpdatedAt: snapshot.backgroundAgentJob.baselineSummaryUpdatedAt ?? null,
         conversationId: snapshot.backgroundAgentJob.conversationId,
         target: 'new',
         startedAt: snapshot.backgroundAgentJob.startedAt,
         status: snapshot.backgroundAgentJob.status,
+        needsAuth: Boolean(snapshot.backgroundAgentJob.needsAuth),
         error: snapshot.backgroundAgentJob.error ?? null,
       }
     : null;
@@ -324,8 +332,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const hasRunningBgAgentJob = Boolean(
     effectiveBgAgentJob && effectiveBgAgentJob.status !== 'stopped'
   );
+  const agyCliReady = Boolean(snapshot?.environment.agyCliReady);
   const canAutoDispatchBackground =
-    bridge.canSendMessage() || Boolean(snapshot?.environment.conversationServiceReady);
+    agyCliReady ||
+    bridge.canSendMessage() ||
+    Boolean(snapshot?.environment.conversationServiceReady);
 
   useEffect(() => {
     if (!hostReady || demoMode || (!isRecording && !isTranscribing && !hasRunningBgAgentJob)) return;
@@ -354,19 +365,23 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
             showToast('วิเคราะห์และสรุปประชุมเสร็จแล้ว');
           } else if (
             next.backgroundAgentJob &&
-            next.backgroundAgentJob.meetingId === effectiveBgAgentJob.meetingId &&
-            next.backgroundAgentJob.status === 'stopped'
+            next.backgroundAgentJob.meetingId === effectiveBgAgentJob.meetingId
           ) {
             setBgAgentJob({
               meetingId: next.backgroundAgentJob.meetingId,
               label: next.backgroundAgentJob.label,
               title: next.backgroundAgentJob.title,
+              runner: next.backgroundAgentJob.runner,
+              progressMessage: next.backgroundAgentJob.progressMessage ?? null,
+              logs: next.backgroundAgentJob.logs ?? [],
               baselineSummaryUpdatedAt:
                 next.backgroundAgentJob.baselineSummaryUpdatedAt ??
                 effectiveBgAgentJob.baselineSummaryUpdatedAt,
               conversationId: next.backgroundAgentJob.conversationId,
+              target: effectiveBgAgentJob.target || 'new',
               startedAt: next.backgroundAgentJob.startedAt,
-              status: 'stopped',
+              status: next.backgroundAgentJob.status,
+              needsAuth: Boolean(next.backgroundAgentJob.needsAuth),
               error: next.backgroundAgentJob.error ?? null,
             });
           } else if (Date.now() - effectiveBgAgentJob.startedAt > 10 * 60 * 1000) {
@@ -390,6 +405,47 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     isTranscribing,
     hasRunningBgAgentJob,
     effectiveBgAgentJob,
+    bridge,
+    snapshot?.projectPath,
+    selectedMeetingId,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (!awaitingAgySetup || agyCliReady || !hostReady || demoMode || !bridge.setupAgy) return;
+    let cancelled = false;
+    const startedAt = Date.now();
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      if (Date.now() - startedAt > 3 * 60 * 1000) {
+        setAwaitingAgySetup(false);
+        return;
+      }
+      try {
+        const res = await bridge.setupAgy!({
+          action: 'check',
+          projectPath: snapshot?.projectPath,
+          meetingId: selectedMeetingId || undefined,
+        });
+        if (cancelled) return;
+        if (res.agyCliReady) {
+          setSnapshot(res.snapshot);
+          setAwaitingAgySetup(false);
+          showToast('พบ agy CLI พร้อมใช้งานแล้ว — กดวิเคราะห์และสรุปได้ทันที');
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    awaitingAgySetup,
+    agyCliReady,
+    hostReady,
+    demoMode,
     bridge,
     snapshot?.projectPath,
     selectedMeetingId,
@@ -603,6 +659,39 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     if (ok) showToast('เปลี่ยนชื่อการประชุมแล้ว');
   };
 
+  const handleSetupAgy = async (action: 'auto' | 'login' | 'check' = 'auto') => {
+    if (!bridge.setupAgy) return;
+    setBusyAction('setup_agy');
+    setErrorMsg(null);
+    try {
+      const res = await bridge.setupAgy({
+        action,
+        projectPath: snapshot?.projectPath,
+        meetingId: selectedMeetingId || undefined,
+      });
+      setSnapshot(res.snapshot);
+      if (res.agyCliReady && action === 'check') {
+        setAwaitingAgySetup(false);
+      } else if (res.launched && !res.agyCliReady) {
+        setAwaitingAgySetup(true);
+      }
+      if (!res.launched && res.command) {
+        try {
+          await navigator.clipboard.writeText(res.command);
+          showToast('คัดลอกคำสั่งติดตั้ง agy CLI แล้ว — วางใน Terminal ได้เลย');
+          return;
+        } catch {
+          // fall through to message toast
+        }
+      }
+      showToast(res.message || (res.agyCliReady ? 'agy CLI พร้อมใช้งานแล้ว' : 'ดำเนินการแล้ว'));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const dispatchPrompt = async (
     promptText: string,
     label: string,
@@ -612,6 +701,47 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     }
   ) => {
     const target = options?.target ?? 'current';
+
+    // 1. Primary runner: agy CLI works identically in both Global View & Side Pane without touching chat
+    if (options?.meeting && agyCliReady && bridge.dispatchBackground) {
+      try {
+        const res = await bridge.dispatchBackground({
+          projectPath: snapshot?.projectPath,
+          meetingId: options.meeting.id,
+          prompt: promptText,
+          title: `สรุปประชุม: ${options.meeting.title}`,
+          label,
+          baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+          runner: 'agy_cli',
+        });
+        if (res.ok) {
+          setFailedCurrentDispatch(null);
+          setErrorMsg(null);
+          setGeneratedPrompt(null);
+          setBgAgentJob({
+            meetingId: options.meeting.id,
+            label,
+            title: res.title || `สรุปประชุม: ${options.meeting.title}`,
+            runner: 'agy_cli',
+            progressMessage:
+              res.job?.progressMessage || 'กำลังเชื่อมต่อ Antigravity CLI (agy)...',
+            logs: res.job?.logs ?? [],
+            baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+            target: 'new',
+            startedAt: res.job?.startedAt || Date.now(),
+            status: 'running',
+            needsAuth: false,
+            error: null,
+          });
+          showToast(`${label} — กำลังรันผ่าน agy CLI`);
+          return;
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // 2. Fallback in Side Pane: send to current chat, auto-fallback to new background chat on failure
     if (bridge.canSendMessage()) {
       const res = await bridge.sendChatPrompt(promptText, { target });
       if (res.ok) {
@@ -641,6 +771,27 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         return;
       }
 
+      if (target === 'current' && options?.meeting) {
+        const bgRes = await bridge.sendChatPrompt(promptText, { target: 'new' });
+        if (bgRes.ok) {
+          setFailedCurrentDispatch(null);
+          setErrorMsg(null);
+          setGeneratedPrompt(null);
+          setBgAgentJob({
+            meetingId: options.meeting.id,
+            label,
+            baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+            conversationId: bgRes.conversationId,
+            target: 'new',
+            startedAt: Date.now(),
+            status: 'running',
+            error: null,
+          });
+          showToast(`${label} — ส่งเข้าแชท Background อัตโนมัติแล้ว`);
+          return;
+        }
+      }
+
       const detail = res.error || `Host ปฏิเสธ ui/message (target=${target})`;
       setErrorMsg(`ส่งคำสั่งเข้าแชทไม่สำเร็จ: ${detail}`);
       setGeneratedPrompt(promptText);
@@ -657,14 +808,17 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         await navigator.clipboard.writeText(promptText);
         showToast(
           target === 'current'
-            ? 'ส่งเข้าแชทปัจจุบันไม่สำเร็จ — คัดลอก Prompt สำรองไว้แล้ว'
+            ? 'ส่งเข้าแชทไม่สำเร็จ — คัดลอก Prompt สำรองไว้แล้ว'
             : 'ส่งเข้าแชท Background ไม่สำเร็จ — คัดลอก Prompt สำรองไว้แล้ว'
         );
       } catch {
         showToast('ส่งคำสั่งเข้าแชทไม่สำเร็จ — ดูรายละเอียดด้านบน');
       }
       return;
-    } else if (
+    }
+
+    // 3. Passive fallback: ConversationService (if Antigravity injects LS env into MCP server)
+    if (
       options?.meeting &&
       snapshot?.environment.conversationServiceReady &&
       bridge.dispatchBackground
@@ -677,6 +831,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
           title: `สรุปประชุม: ${options.meeting.title}`,
           label,
           baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
+          runner: 'conversation_service',
         });
         if (res.ok) {
           setFailedCurrentDispatch(null);
@@ -685,6 +840,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
             meetingId: options.meeting.id,
             label,
             title: res.title || `สรุปประชุม: ${options.meeting.title}`,
+            runner: 'conversation_service',
             baselineSummaryUpdatedAt: options.meeting.summaryUpdatedAt || null,
             conversationId: res.conversationId,
             target: 'new',
@@ -699,11 +855,13 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     }
+
+    // 4. Global View without agy CLI: copy prompt fallback + guide user to 1-click agy setup
     setFailedCurrentDispatch(null);
     setGeneratedPrompt(promptText);
     try {
       await navigator.clipboard.writeText(promptText);
-      showToast('คัดลอก Prompt แล้ว (เปิดผ่าน Side Pane เพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ)');
+      showToast('คัดลอก Prompt แล้ว — กด "ติดตั้ง & ล็อกอิน agy" เพื่อรันอัตโนมัติโดยไม่ต้องเปิดแชท');
     } catch {
       showToast('สร้าง Prompt พร้อมแล้ว');
     }
@@ -767,7 +925,9 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         if (snapshotSeqRef.current === seq) {
           applySnapshot(res.snapshot);
         }
-        if (res.deletedConversation) {
+        if (res.killedProcess || job.runner === 'agy_cli') {
+          showToast('ยกเลิกการทำงานของ agy CLI แล้ว');
+        } else if (res.deletedConversation) {
           showToast('ยกเลิกการวิเคราะห์และลบแชท Background แล้ว');
         } else {
           showToast(
@@ -833,6 +993,8 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         chunkSeconds: snapshot.config.chunkSeconds,
         whisperBinaryPath: snapshot.config.whisperBinaryPath,
         whisperModelPath: snapshot.config.whisperModelPath,
+        agyCliPath: snapshot.config.agyCliPath || '',
+        agyCliModel: snapshot.config.agyCliModel || '',
         geminiApiKey: snapshot.config.geminiApiKeyMasked || '',
         geminiModel: snapshot.config.geminiModel,
         antigravityModel: snapshot.config.antigravityModel || 'pro',
@@ -855,11 +1017,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         includeTranscript,
       });
       setSnapshot(res.snapshot);
-      showToast(
-        includeTranscript
-          ? 'สร้างรายงาน PDF พร้อม Transcript แล้ว'
-          : 'สร้างรายงาน PDF เรียบร้อยแล้ว'
-      );
+      const baseMsg = includeTranscript
+        ? 'สร้างรายงาน PDF พร้อม Transcript แล้ว'
+        : 'สร้างรายงาน PDF เรียบร้อยแล้ว';
+      const warningText = res.warnings && res.warnings.length > 0 ? ` (${res.warnings[0]})` : '';
+      showToast(`${baseMsg}${warningText}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -907,10 +1069,15 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
 
   const selected = snapshot?.selectedMeeting || null;
   const env = snapshot?.environment;
-  const needsMacPermissions =
-    env?.platform === 'darwin' &&
-    (env.permissions.micPermission !== 'authorized' || !env.permissions.screenPermission);
-  const hasSetupNotice = needsMacPermissions || !env?.whisperReady;
+  const needsAudioPermissions =
+    (env?.platform === 'darwin' &&
+      (env.permissions.micPermission !== 'authorized' || !env.permissions.screenPermission)) ||
+    (env?.platform === 'win32' && env.permissions.micPermission === 'denied');
+  const effectiveDefaultEngine = snapshot?.config.defaultEngine || 'antigravity_native';
+  const hasSetupNotice =
+    needsAudioPermissions ||
+    (effectiveDefaultEngine === 'local_whisper' && !env?.whisperReady) ||
+    (effectiveDefaultEngine === 'antigravity_native' && !canAutoDispatchBackground);
 
   const filteredSegments = useMemo(() => {
     const segs = selected?.transcriptSegments || [];
@@ -1270,8 +1437,9 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
               <LiveConsole
                 recording={snapshot.recording}
                 appendTarget={appendTargetInfo}
+                platform={env?.platform || 'darwin'}
                 liveRecordingSupported={Boolean(env?.liveRecordingSupported)}
-                needsMacPermissions={Boolean(needsMacPermissions)}
+                needsAudioPermissions={Boolean(needsAudioPermissions)}
                 micPermission={env?.permissions.micPermission || 'unknown'}
                 screenPermission={Boolean(env?.permissions.screenPermission)}
                 templates={snapshot.templates}
@@ -1422,6 +1590,8 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                     transcriptionJob={snapshot?.transcriptionJob}
                     bgAgentJob={effectiveBgAgentJob}
                     canAutoDispatchBackground={canAutoDispatchBackground}
+                    agyCliReady={agyCliReady}
+                    agySetupPending={awaitingAgySetup}
                     selectedEngine={selectedEngine}
                     summaryTemplate={summaryTemplate}
                     showReanalyze={showReanalyze}
@@ -1462,6 +1632,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                       }
                     }}
                     onCancelBgJob={() => void handleCancelBgJob()}
+                    onSetupAgy={(action) => void handleSetupAgy(action)}
                     onRetryInBackground={
                       failedCurrentDispatch && failedCurrentDispatch.meeting.id === selected.id
                         ? () => {
@@ -1902,14 +2073,21 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
           screenPermission={Boolean(env?.permissions.screenPermission)}
           detectedWhisperBinary={snapshot?.config.detectedWhisperBinary}
           detectedWhisperModel={snapshot?.config.detectedWhisperModel}
+          detectedAgyCli={snapshot?.config.detectedAgyCli || snapshot?.environment.agyCliPath}
+          pdfEngineName={snapshot?.config.pdfEngineName}
           detectedPdfBrowser={snapshot?.config.detectedPdfBrowser}
           busy={Boolean(busyAction)}
           onChange={setCfgDraft}
           onPermissions={(action) => void runAction('perm', () => bridge.permissions(action))}
+          onSetupAgy={(action) => void handleSetupAgy(action)}
           onPickLogo={() => void handlePickLogo()}
           onSave={() =>
             void runAction('settings', () => bridge.updateConfig({ ...cfgDraft })).then((ok) => {
               if (ok) {
+                setSelectedEngine(ok.config.defaultEngine);
+                setRecSource(ok.config.defaultSource);
+                setRecTemplate(ok.config.defaultTemplate);
+                setRecLanguage(ok.config.defaultLanguage);
                 setShowSettings(false);
                 showToast('บันทึกการตั้งค่าแล้ว');
               }

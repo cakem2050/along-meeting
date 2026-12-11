@@ -28,8 +28,9 @@ interface AppendTarget {
 interface LiveConsoleProps {
   recording: RecordingStatus;
   appendTarget?: AppendTarget | null;
+  platform?: string;
   liveRecordingSupported: boolean;
-  needsMacPermissions: boolean;
+  needsAudioPermissions: boolean;
   micPermission: string;
   screenPermission: boolean;
   templates: TemplateOpt[];
@@ -85,8 +86,9 @@ function todayLabel(): string {
 export function LiveConsole({
   recording,
   appendTarget = null,
+  platform = 'darwin',
   liveRecordingSupported,
-  needsMacPermissions,
+  needsAudioPermissions,
   micPermission,
   screenPermission,
   templates,
@@ -335,7 +337,9 @@ export function LiveConsole({
           </div>
           {(recording.source === 'both' || recording.source === 'mic') && (
             <div className="ms-menubar-tip">
-              สลับปิด/เปิดไมค์ได้ทันทีจากปุ่มด้านบน หรือคลิกซ้ายที่ไอคอน Along Meeting บน macOS Menu Bar
+              {platform === 'win32'
+                ? 'สลับปิด/เปิดไมค์ได้ทันทีจากปุ่มด้านบน หรือคลิกซ้ายที่ไอคอน Along Meeting บน Windows System Tray (มุมขวาล่าง)'
+                : 'สลับปิด/เปิดไมค์ได้ทันทีจากปุ่มด้านบน หรือคลิกซ้ายที่ไอคอน Along Meeting บน macOS Menu Bar'}
             </div>
           )}
           </>
@@ -400,29 +404,46 @@ export function LiveConsole({
         )}
       </div>
 
-      {/* Quiet inline macOS permissions nudge ONLY when needed */}
-      {needsMacPermissions && !recording.isRecording && (
+      {/* Quiet inline audio permissions nudge ONLY when needed */}
+      {needsAudioPermissions && !recording.isRecording && (
         <div className="ms-perm-whisper">
-          <span>
-            ต้องอนุญาตสิทธิ์ macOS (
-            {micPermission !== 'authorized' ? 'Microphone' : ''}
-            {micPermission !== 'authorized' && !screenPermission ? ' และ ' : ''}
-            {!screenPermission ? 'System Audio' : ''}) ก่อนอัดเสียงสด
-          </span>
-          <span style={{ display: 'inline-flex', gap: 8 }}>
-            <button type="button" className="ms-link-btn" onClick={onRequestPermissions}>
-              ขอสิทธิ์
-            </button>
-            <button
-              type="button"
-              className="ms-link-btn"
-              onClick={() =>
-                onOpenSettingsPane(micPermission !== 'authorized' ? 'open_mic' : 'open_screen')
-              }
-            >
-              เปิด System Settings
-            </button>
-          </span>
+          {platform === 'win32' ? (
+            <>
+              <span>Windows ปิดสิทธิ์ไมโครโฟนสำหรับแอปเดสก์ท็อป กรุณาเปิดสิทธิ์ Microphone ก่อนอัดเสียงจากไมค์</span>
+              <span style={{ display: 'inline-flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="ms-link-btn"
+                  onClick={() => onOpenSettingsPane('open_mic')}
+                >
+                  เปิด Windows Privacy Settings
+                </button>
+              </span>
+            </>
+          ) : (
+            <>
+              <span>
+                ต้องอนุญาตสิทธิ์ macOS (
+                {micPermission !== 'authorized' ? 'Microphone' : ''}
+                {micPermission !== 'authorized' && !screenPermission ? ' และ ' : ''}
+                {!screenPermission ? 'System Audio' : ''}) ก่อนอัดเสียงสด
+              </span>
+              <span style={{ display: 'inline-flex', gap: 8 }}>
+                <button type="button" className="ms-link-btn" onClick={onRequestPermissions}>
+                  ขอสิทธิ์
+                </button>
+                <button
+                  type="button"
+                  className="ms-link-btn"
+                  onClick={() =>
+                    onOpenSettingsPane(micPermission !== 'authorized' ? 'open_mic' : 'open_screen')
+                  }
+                >
+                  เปิด System Settings
+                </button>
+              </span>
+            </>
+          )}
         </div>
       )}
 

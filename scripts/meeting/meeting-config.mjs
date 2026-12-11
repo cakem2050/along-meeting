@@ -3,9 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { detectAgyCli } from './agy-cli-runner.mjs';
 import { countProjectMeetings, isExistingDirectory, normalizeUserDirPath } from './project-picker.mjs';
 
 export const MAX_RECENT_PROJECTS = 10;
+export const CONFIG_SCHEMA_VERSION = 2;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,7 +40,7 @@ export const MEETING_TEMPLATES = [
   },
 ];
 
-export const VALID_ENGINES = new Set(['local_whisper', 'antigravity_native', 'gemini_api']);
+export const VALID_ENGINES = new Set(['antigravity_native', 'local_whisper', 'gemini_api']);
 export const VALID_ANTIGRAVITY_MODELS = new Set(['pro', 'flash', 'flash_lite']);
 export const VALID_SOURCES = new Set(['both', 'mic', 'system']);
 export const VALID_TEMPLATES = new Set(MEETING_TEMPLATES.map((t) => t.id));
@@ -66,23 +68,37 @@ export function getDefaultModelsDir(pluginDataDir) {
   return path.join(resolveMeetingDataDir(pluginDataDir), 'models');
 }
 
-export function getNativeRecorderPath() {
+export function isLiveRecordingSupportedPlatform(platform = process.platform) {
+  return platform === 'darwin' || platform === 'win32';
+}
+
+export function getNativeRecorderPath(platform = process.platform) {
+  if (platform === 'win32') {
+    return path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'meeting-audio-capture-win-x64.exe');
+  }
   return path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'meeting-audio-capture');
 }
 
-export function getNativeRecorderSourcePath() {
+export function getNativeRecorderSourcePath(platform = process.platform) {
+  if (platform === 'win32') {
+    return path.join(REPO_ROOT, 'scripts', 'meeting', 'native-win');
+  }
   return path.join(REPO_ROOT, 'scripts', 'meeting', 'native', 'audio-capture.swift');
 }
 
-function findExecutable(candidates) {
+function findExecutable(candidates, platform = process.platform) {
   for (const candidate of candidates) {
     if (!candidate) continue;
     if (path.isAbsolute(candidate)) {
       if (fs.existsSync(candidate)) return candidate;
       continue;
     }
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    const res = spawnSync(cmd, [candidate], { encoding: 'utf-8', timeout: 3000 });
+    const cmd = platform === 'win32' ? 'where' : 'which';
+    const res = spawnSync(cmd, [candidate], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      windowsHide: true,
+    });
     if (res.status === 0 && res.stdout) {
       const first = res.stdout.trim().split(/\r?\n/)[0]?.trim();
       if (first && fs.existsSync(first)) return first;
@@ -91,12 +107,27 @@ function findExecutable(candidates) {
   return null;
 }
 
-export function detectWhisperBinary(customPath, pluginDataDir) {
+export function detectWhisperBinary(customPath, pluginDataDir, platform = process.platform) {
   const dataDir = resolveMeetingDataDir(pluginDataDir);
+  if (platform === 'win32') {
+    const candidates = [
+      customPath || '',
+      process.env.WHISPER_CLI_PATH || '',
+      path.join(dataDir, 'bin', 'whisper-cli.exe'),
+      path.join(dataDir, 'bin', 'whisper-bin-x64', 'whisper-cli.exe'),
+      path.join(LEGACY_PLUGIN_DATA_DIR, 'bin', 'whisper-cli.exe'),
+      'whisper-cli.exe',
+      'whisper-cli',
+      'whisper-cpp.exe',
+    ];
+    return findExecutable(candidates, platform);
+  }
   const candidates = [
     customPath || '',
     process.env.WHISPER_CLI_PATH || '',
-    path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'whisper-cli'),
+    ...(platform === 'darwin'
+      ? [path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'whisper-cli')]
+      : []),
     path.join(dataDir, 'bin', 'whisper-cli'),
     path.join(LEGACY_PLUGIN_DATA_DIR, 'bin', 'whisper-cli'),
     'whisper-cli',
@@ -106,7 +137,7 @@ export function detectWhisperBinary(customPath, pluginDataDir) {
     '/opt/homebrew/bin/whisper-cpp',
     '/usr/local/bin/whisper-cpp',
   ];
-  return findExecutable(candidates);
+  return findExecutable(candidates, platform);
 }
 
 export function detectWhisperModel(pluginDataDir, customPath) {
@@ -133,19 +164,52 @@ export function detectWhisperModel(pluginDataDir, customPath) {
   return null;
 }
 
-export function detectAudioConverter() {
-  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/afconvert')) {
+export function detectAudioConverter(pluginDataDir, platform = process.platform) {
+  if (platform === 'darwin' && fs.existsSync('/usr/bin/afconvert')) {
     return { kind: 'afconvert', path: '/usr/bin/afconvert' };
   }
-  const ffmpeg = findExecutable(['ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg']);
+  const dataDir = resolveMeetingDataDir(pluginDataDir);
+  const ffmpegCandidates =
+    platform === 'win32'
+      ? [
+          path.join(dataDir, 'bin', 'ffmpeg.exe'),
+          'ffmpeg.exe',
+          'ffmpeg',
+        ]
+      : [
+          path.join(dataDir, 'bin', 'ffmpeg'),
+          'ffmpeg',
+          '/opt/homebrew/bin/ffmpeg',
+          '/usr/local/bin/ffmpeg',
+        ];
+  const ffmpeg = findExecutable(ffmpegCandidates, platform);
   if (ffmpeg) {
     return { kind: 'ffmpeg', path: ffmpeg };
   }
   return null;
 }
 
+export function detectFfprobe(pluginDataDir, platform = process.platform) {
+  const dataDir = resolveMeetingDataDir(pluginDataDir);
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(dataDir, 'bin', 'ffprobe.exe'),
+          'ffprobe.exe',
+          'ffprobe',
+        ]
+      : [
+          path.join(dataDir, 'bin', 'ffprobe'),
+          'ffprobe',
+          '/opt/homebrew/bin/ffprobe',
+          '/usr/local/bin/ffprobe',
+        ];
+  return findExecutable(candidates, platform);
+}
+
 export function getDefaultMeetingConfig() {
   return {
+    configVersion: CONFIG_SCHEMA_VERSION,
     defaultEngine: 'antigravity_native',
     defaultSource: 'both',
     defaultTemplate: 'general_mom',
@@ -153,6 +217,8 @@ export function getDefaultMeetingConfig() {
     chunkSeconds: 300,
     whisperBinaryPath: '',
     whisperModelPath: '',
+    agyCliPath: '',
+    agyCliModel: '',
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
     antigravityModel: 'pro',
@@ -221,9 +287,18 @@ export function loadMeetingConfig(pluginDataDir) {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(sourcePath, 'utf-8'));
+    const rawVersion = Number(raw.configVersion) || 1;
+    // Migrate v1 configs that implicitly persisted the legacy 'local_whisper' default
+    const resolvedDefaultEngine =
+      rawVersion < CONFIG_SCHEMA_VERSION && raw.defaultEngine === 'local_whisper'
+        ? defaults.defaultEngine
+        : VALID_ENGINES.has(raw.defaultEngine)
+          ? raw.defaultEngine
+          : defaults.defaultEngine;
     return {
       ...defaults,
-      defaultEngine: VALID_ENGINES.has(raw.defaultEngine) ? raw.defaultEngine : defaults.defaultEngine,
+      configVersion: CONFIG_SCHEMA_VERSION,
+      defaultEngine: resolvedDefaultEngine,
       defaultSource: VALID_SOURCES.has(raw.defaultSource) ? raw.defaultSource : defaults.defaultSource,
       defaultTemplate: VALID_TEMPLATES.has(raw.defaultTemplate) ? raw.defaultTemplate : defaults.defaultTemplate,
       defaultLanguage: typeof raw.defaultLanguage === 'string' && raw.defaultLanguage.trim()
@@ -234,6 +309,8 @@ export function loadMeetingConfig(pluginDataDir) {
         : defaults.chunkSeconds,
       whisperBinaryPath: typeof raw.whisperBinaryPath === 'string' ? raw.whisperBinaryPath.trim() : '',
       whisperModelPath: typeof raw.whisperModelPath === 'string' ? raw.whisperModelPath.trim() : '',
+      agyCliPath: typeof raw.agyCliPath === 'string' ? raw.agyCliPath.trim() : '',
+      agyCliModel: typeof raw.agyCliModel === 'string' ? raw.agyCliModel.trim() : '',
       geminiApiKey: typeof raw.geminiApiKey === 'string' ? raw.geminiApiKey.trim() : '',
       geminiModel: typeof raw.geminiModel === 'string' && raw.geminiModel.trim()
         ? raw.geminiModel.trim()
@@ -255,7 +332,7 @@ export function loadMeetingConfig(pluginDataDir) {
 
 export function saveMeetingConfig(pluginDataDir, patch) {
   const current = loadMeetingConfig(pluginDataDir);
-  const next = { ...current };
+  const next = { ...current, configVersion: CONFIG_SCHEMA_VERSION };
 
   if (patch && typeof patch === 'object') {
     if (VALID_ENGINES.has(patch.defaultEngine)) next.defaultEngine = patch.defaultEngine;
@@ -272,6 +349,12 @@ export function saveMeetingConfig(pluginDataDir, patch) {
     }
     if (typeof patch.whisperModelPath === 'string') {
       next.whisperModelPath = patch.whisperModelPath.trim();
+    }
+    if (typeof patch.agyCliPath === 'string') {
+      next.agyCliPath = patch.agyCliPath.trim();
+    }
+    if (typeof patch.agyCliModel === 'string') {
+      next.agyCliModel = patch.agyCliModel.trim();
     }
     if (typeof patch.geminiApiKey === 'string') {
       // Allow explicit empty string to clear; ignore masked placeholder
@@ -323,6 +406,7 @@ export function redactMeetingConfigForUi(config, pluginDataDir) {
   const effectiveKey = resolveEffectiveGeminiKey(config);
   const detectedBin = detectWhisperBinary(config.whisperBinaryPath, pluginDataDir);
   const detectedModel = detectWhisperModel(pluginDataDir, config.whisperModelPath);
+  const detectedAgy = detectAgyCli(config.agyCliPath);
   return {
     defaultEngine: config.defaultEngine,
     defaultSource: config.defaultSource,
@@ -331,8 +415,11 @@ export function redactMeetingConfigForUi(config, pluginDataDir) {
     chunkSeconds: config.chunkSeconds,
     whisperBinaryPath: config.whisperBinaryPath,
     whisperModelPath: config.whisperModelPath,
+    agyCliPath: config.agyCliPath || '',
+    agyCliModel: config.agyCliModel || '',
     detectedWhisperBinary: detectedBin,
     detectedWhisperModel: detectedModel,
+    detectedAgyCli: detectedAgy,
     hasGeminiApiKey: Boolean(effectiveKey),
     geminiApiKeyMasked: effectiveKey
       ? `${effectiveKey.slice(0, 4)}••••${effectiveKey.slice(-4)}`

@@ -39,14 +39,14 @@ function isCancelledError(err) {
 function terminateChildProcess(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return null;
   try {
-    proc.kill('SIGTERM');
+    proc.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
   } catch {
     // ignore already-exited process
   }
   const killTimer = setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null) {
       try {
-        proc.kill('SIGKILL');
+        proc.kill(process.platform === 'win32' ? undefined : 'SIGKILL');
       } catch {
         // ignore
       }
@@ -114,7 +114,7 @@ function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix, si
       outPrefix,
       '--no-prints',
     ];
-    const proc = spawn(whisperBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(whisperBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     if (typeof onSpawn === 'function') {
       onSpawn(proc);
     }

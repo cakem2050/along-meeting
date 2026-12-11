@@ -20,9 +20,9 @@ import {
   revealFolderInOs,
 } from './project-picker.mjs';
 import {
-  detectPdfBrowser,
+  PDF_ENGINE_DISPLAY_NAME,
+  PDF_ENGINE_ID,
   generateMeetingPdf,
-  getBrowserDisplayName,
 } from './pdf-report.mjs';
 import {
   addBookmark,
@@ -42,6 +42,11 @@ import {
   buildAgentSummaryPrompt,
 } from './transcribe-manager.mjs';
 import {
+  AgyCliRunner,
+  detectAgyCli,
+  launchAgySetupTerminal,
+} from './agy-cli-runner.mjs';
+import {
   createBackgroundConversation,
   deleteConversation,
   getConversationStatus,
@@ -55,7 +60,7 @@ export function buildMeetingToolDefinitions() {
     {
       name: 'ui_preview_meeting_studio',
       description:
-        'Open Along Meeting (MCP App) in the side pane or sidebar to record meetings (macOS Dual-Channel System Audio + Mic, no BlackHole required), import audio files, take timestamped bookmarks, transcribe offline via whisper.cpp or Antigravity Native, summarize with templates, and optionally hand off to PRD / PM Workspace / ClickUp / Google Sheet.',
+        'Open Along Meeting (MCP App) in the side pane or sidebar to record meetings (macOS & Windows Dual-Channel System Audio + Mic, no virtual audio drivers required), import audio files, take timestamped bookmarks, transcribe offline via whisper.cpp or Antigravity Native, summarize with templates, and optionally hand off to PRD / PM Workspace / ClickUp / Google Sheet.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -116,7 +121,7 @@ export function buildMeetingToolDefinitions() {
           meetingId: { type: 'string', description: 'Meeting folder ID' },
           engine: {
             type: 'string',
-            enum: ['local_whisper', 'antigravity_native', 'gemini_api'],
+            enum: ['antigravity_native', 'local_whisper', 'gemini_api'],
           },
           language: { type: 'string' },
           segments: {
@@ -213,7 +218,7 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_start_recording',
-      description: 'App-only tool to start native macOS dual-channel audio recording (optionally appending a new round to an existing meetingId).',
+      description: 'App-only tool to start native macOS/Windows dual-channel audio recording (optionally appending a new round to an existing meetingId).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -333,7 +338,7 @@ export function buildMeetingToolDefinitions() {
         properties: {
           projectPath: { type: 'string' },
           meetingId: { type: 'string' },
-          engine: { type: 'string', enum: ['local_whisper', 'antigravity_native', 'gemini_api'] },
+          engine: { type: 'string', enum: ['antigravity_native', 'local_whisper', 'gemini_api'] },
           language: { type: 'string' },
           template: { type: 'string' },
           forceRetranscribe: { type: 'boolean' },
@@ -425,6 +430,8 @@ export function buildMeetingToolDefinitions() {
           chunkSeconds: { type: 'number' },
           whisperBinaryPath: { type: 'string' },
           whisperModelPath: { type: 'string' },
+          agyCliPath: { type: 'string' },
+          agyCliModel: { type: 'string' },
           geminiApiKey: { type: 'string' },
           geminiModel: { type: 'string' },
           antigravityModel: { type: 'string', enum: ['pro', 'flash', 'flash_lite'] },
@@ -437,7 +444,7 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_permissions',
-      description: 'App-only tool to check, request, or open macOS System Settings for Microphone / Screen & System Audio permissions.',
+      description: 'App-only tool to check, request, or open macOS/Windows audio permissions & privacy settings.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -538,7 +545,7 @@ export function buildMeetingToolDefinitions() {
     {
       name: 'app_meeting_dispatch_background',
       description:
-        'App-only tool to dispatch a meeting analysis/summarization prompt to a new Antigravity background conversation via ConversationService when Global View lacks message capability.',
+        'App-only tool to dispatch a meeting analysis/summarization prompt in the background via agy CLI (primary) or Antigravity ConversationService (fallback).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -548,9 +555,24 @@ export function buildMeetingToolDefinitions() {
           title: { type: 'string' },
           label: { type: 'string' },
           baselineSummaryUpdatedAt: { type: 'string' },
-          model: { type: 'string', enum: ['pro', 'flash', 'flash_lite'] },
+          model: { type: 'string' },
+          runner: { type: 'string', enum: ['auto', 'agy_cli', 'conversation_service'] },
         },
         required: ['meetingId', 'prompt'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_setup_agy',
+      description:
+        'App-only tool to check Antigravity CLI (agy) availability or launch a terminal window to install and authenticate agy CLI.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['auto', 'install_and_login', 'login', 'check'] },
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+        },
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -569,7 +591,7 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_cancel_bg_job',
-      description: 'App-only tool to cancel a running Antigravity background agent job by stopping tracking and attempting DeleteConversation when ConversationService is available.',
+      description: 'App-only tool to cancel a running Antigravity background agent job by terminating an active agy CLI process or attempting DeleteConversation when ConversationService is available.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -584,9 +606,10 @@ export function buildMeetingToolDefinitions() {
   ];
 }
 
-const PDF_BROWSER_CACHE_TTL_MS = 60_000;
+const AGY_CLI_CACHE_TTL_MS = 15_000;
 const BG_JOB_GRACE_MS = 4_000;
 const BG_JOB_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_BG_JOB_LOGS = 100;
 
 export class MeetingService {
   constructor(pluginDataDir, options = {}) {
@@ -595,10 +618,44 @@ export class MeetingService {
     this.fetchImpl = options.fetchImpl || fetch;
     this.recorder = new RecorderManager(pluginDataDir);
     this.transcriber = new TranscribeManager(pluginDataDir, { fetchImpl: this.fetchImpl });
+    this.agyRunner =
+      options.agyRunner ||
+      new AgyCliRunner({
+        env: options.agyEnv || process.env,
+        ...(options.agySpawnFn ? { spawnFn: options.agySpawnFn } : {}),
+        ...(options.agyTimeoutMs ? { timeoutMs: options.agyTimeoutMs } : {}),
+      });
+    this.agyDetectFn =
+      options.agyDetectFn ||
+      ((customPath) => detectAgyCli(customPath, { env: options.agyEnv || process.env }));
+    this.agySetupFn = options.agySetupFn || ((opts) => launchAgySetupTerminal(opts));
     this.bgJobs = new Map();
     this.lastProjectPath = null;
-    this._pdfBrowserCache = undefined;
-    this._pdfBrowserCacheAt = 0;
+    this._agyCliCache = undefined;
+    this._agyCliCacheAt = 0;
+  }
+
+  _appendBgJobLog(job, entry) {
+    if (!job || !entry || !entry.message) return;
+    if (!Array.isArray(job.logs)) job.logs = [];
+    const last = job.logs[job.logs.length - 1];
+    if (
+      last &&
+      last.level === entry.level &&
+      last.message === entry.message &&
+      (last.detail || null) === (entry.detail || null)
+    ) {
+      return;
+    }
+    job.logs.push({
+      ts: entry.ts || new Date().toISOString(),
+      level: entry.level || 'info',
+      message: String(entry.message),
+      ...(entry.detail ? { detail: String(entry.detail) } : {}),
+    });
+    if (job.logs.length > MAX_BG_JOB_LOGS) {
+      job.logs.splice(0, job.logs.length - MAX_BG_JOB_LOGS);
+    }
   }
 
   _serializeBgJob(job) {
@@ -606,14 +663,37 @@ export class MeetingService {
     return {
       meetingId: job.meetingId,
       conversationId: job.conversationId,
+      runner: job.runner || 'conversation_service',
       title: job.title,
       label: job.label,
+      progressMessage: job.progressMessage || null,
+      logs: Array.isArray(job.logs) ? job.logs : [],
       baselineSummaryUpdatedAt: job.baselineSummaryUpdatedAt,
       startedAt: job.startedAt,
       status: job.status,
       runState: job.runState,
+      needsAuth: Boolean(job.needsAuth),
       error: job.error || null,
     };
+  }
+
+  getCachedAgyCli({ force = false, customPath } = {}) {
+    if (
+      !force &&
+      customPath === undefined &&
+      this._agyCliCache !== undefined &&
+      Date.now() - this._agyCliCacheAt < AGY_CLI_CACHE_TTL_MS
+    ) {
+      return this._agyCliCache;
+    }
+    const effectiveCustomPath =
+      customPath !== undefined ? customPath : loadMeetingConfig(this.pluginDataDir).agyCliPath;
+    const detected = this.agyDetectFn(effectiveCustomPath) || null;
+    if (customPath === undefined) {
+      this._agyCliCache = detected;
+      this._agyCliCacheAt = Date.now();
+    }
+    return detected;
   }
 
   async _refreshBackgroundJob(meetingId, selectedMeeting) {
@@ -632,8 +712,18 @@ export class MeetingService {
     }
 
     if (Date.now() - job.startedAt > BG_JOB_TIMEOUT_MS) {
+      if (job.runner === 'agy_cli') {
+        this.agyRunner.cancelJob(meetingId);
+      }
       job.status = 'stopped';
-      job.error = `แชท Background "${job.title}" ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกสรุป — ลองเปิดดูแชทในแถบซ้ายหรือกดลองใหม่`;
+      job.error =
+        job.runner === 'agy_cli'
+          ? `Antigravity CLI (agy) ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกสรุป — สามารถกดลองใหม่ได้`
+          : `แชท Background "${job.title}" ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกสรุป — ลองเปิดดูแชทในแถบซ้ายหรือกดลองใหม่`;
+      return this._serializeBgJob(job);
+    }
+
+    if (job.runner === 'agy_cli') {
       return this._serializeBgJob(job);
     }
 
@@ -662,16 +752,6 @@ export class MeetingService {
     }
 
     return this._serializeBgJob(job);
-  }
-
-  getCachedPdfBrowser({ force = false } = {}) {
-    if (!force && this._pdfBrowserCache !== undefined && Date.now() - this._pdfBrowserCacheAt < PDF_BROWSER_CACHE_TTL_MS) {
-      return this._pdfBrowserCache;
-    }
-    const detected = detectPdfBrowser();
-    this._pdfBrowserCache = detected;
-    this._pdfBrowserCacheAt = Date.now();
-    return detected;
   }
 
   resolveProjectPath(candidate, { persist = true } = {}) {
@@ -704,7 +784,7 @@ export class MeetingService {
     const backgroundAgentJob = selectedId ? this._serializeBgJob(this.bgJobs.get(selectedId)) : null;
     const config = loadMeetingConfig(this.pluginDataDir);
     const recentProjects = listEnrichedRecentProjects(this.pluginDataDir, resolvedProject);
-    const detectedPdfBrowserPath = this.getCachedPdfBrowser({ force: refreshEnv });
+    const detectedAgyCliPath = this.getCachedAgyCli({ force: refreshEnv });
     const env = this.recorder.checkEnvironment({ force: refreshEnv });
     const uiConfig = redactMeetingConfigForUi(config, this.pluginDataDir);
 
@@ -713,13 +793,17 @@ export class MeetingService {
       generatedAt: new Date().toISOString(),
       environment: {
         ...env,
-        pdfReady: Boolean(detectedPdfBrowserPath),
-        pdfBrowserPath: detectedPdfBrowserPath,
+        pdfReady: true,
+        pdfEngine: PDF_ENGINE_ID,
+        agyCliReady: Boolean(detectedAgyCliPath),
+        agyCliPath: detectedAgyCliPath,
         conversationServiceReady: isConversationServiceConfigured(this.conversationEnv),
       },
       config: {
         ...uiConfig,
-        detectedPdfBrowser: getBrowserDisplayName(detectedPdfBrowserPath),
+        detectedAgyCli: detectedAgyCliPath,
+        pdfEngine: PDF_ENGINE_ID,
+        pdfEngineName: PDF_ENGINE_DISPLAY_NAME,
       },
       templates: MEETING_TEMPLATES,
       recording,
@@ -743,7 +827,7 @@ export class MeetingService {
       const summaryText = [
         `Along Meeting (${snapshot.meetings.length} meetings in ${snapshot.projectPath}/docs/meetings/).`,
         recLine,
-        `Local Whisper: ${snapshot.environment.whisperReady ? 'Ready' : 'Not configured'} | Native macOS Recorder: ${snapshot.environment.nativeRecorderReady ? 'Ready' : 'Pending/Non-macOS'} | ConversationService: ${snapshot.environment.conversationServiceReady ? 'Ready' : 'Unavailable'}`,
+        `Local Whisper: ${snapshot.environment.whisperReady ? 'Ready' : 'Not configured'} | Native Recorder (${snapshot.environment.platform}): ${snapshot.environment.nativeRecorderReady ? 'Ready' : 'Pending/Unsupported'} | agy CLI: ${snapshot.environment.agyCliReady ? 'Ready' : 'Not installed'} | ConversationService: ${snapshot.environment.conversationServiceReady ? 'Ready' : 'Unavailable'}`,
       ].join('\n');
       return {
         content: [{ type: 'text', text: summaryText }],
@@ -864,11 +948,15 @@ export class MeetingService {
         },
         includeTranscript: Boolean(toolArgs.includeTranscript),
       });
+      const warnText =
+        Array.isArray(pdfRes.warnings) && pdfRes.warnings.length > 0
+          ? ` (Warning: ${pdfRes.warnings.join('; ')})`
+          : '';
       return {
         content: [
           {
             type: 'text',
-            text: `Exported PDF report to ${pdfRes.pdfPath} (${Math.round(pdfRes.sizeBytes / 1024)} KB${pdfRes.includeTranscript ? ', with full transcript appendix' : ''}).`,
+            text: `Exported PDF report to ${pdfRes.pdfPath} (${Math.round(pdfRes.sizeBytes / 1024)} KB${pdfRes.includeTranscript ? ', with full transcript appendix' : ''}).${warnText}`,
           },
         ],
         structuredContent: {
@@ -876,7 +964,9 @@ export class MeetingService {
           sizeBytes: pdfRes.sizeBytes,
           updatedAt: pdfRes.updatedAt,
           includeTranscript: pdfRes.includeTranscript,
-          browserName: pdfRes.browserName,
+          pdfEngine: pdfRes.pdfEngine,
+          engineName: pdfRes.engineName,
+          warnings: pdfRes.warnings || [],
           meeting: pdfRes.meeting,
         },
       };
@@ -1131,6 +1221,9 @@ export class MeetingService {
     if (toolName === 'app_meeting_delete_audio') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
+      if (toolArgs.meetingId) {
+        this.agyRunner.cancelJob(toolArgs.meetingId);
+      }
       const res = deleteMeetingAudio(projectPath, toolArgs.meetingId);
       const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
       return {
@@ -1143,6 +1236,7 @@ export class MeetingService {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
       if (toolArgs.meetingId) {
+        this.agyRunner.cancelJob(toolArgs.meetingId);
         this.bgJobs.delete(toolArgs.meetingId);
       }
       deleteMeeting(projectPath, toolArgs.meetingId);
@@ -1156,8 +1250,8 @@ export class MeetingService {
     if (toolName === 'app_meeting_update_config') {
       saveMeetingConfig(this.pluginDataDir, toolArgs);
       this.recorder.invalidateEnvironmentCache();
-      this._pdfBrowserCache = undefined;
-      this._pdfBrowserCacheAt = 0;
+      this._agyCliCache = undefined;
+      this._agyCliCacheAt = 0;
       const snapshot = this.buildSnapshot({ refreshEnv: true });
       return {
         content: [{ type: 'text', text: 'Along Meeting config updated.' }],
@@ -1269,7 +1363,9 @@ export class MeetingService {
           sizeBytes: pdfRes.sizeBytes,
           updatedAt: pdfRes.updatedAt,
           includeTranscript: pdfRes.includeTranscript,
-          browserName: pdfRes.browserName,
+          pdfEngine: pdfRes.pdfEngine,
+          engineName: pdfRes.engineName,
+          warnings: pdfRes.warnings || [],
           snapshot,
         },
       };
@@ -1316,52 +1412,220 @@ export class MeetingService {
           ? toolArgs.title.trim()
           : `สรุปประชุม: ${meeting.title}`;
       const chosenModel = toolArgs.model || config.antigravityModel || 'pro';
-      const created = await createBackgroundConversation(
-        {
-          prompt: toolArgs.prompt,
+      const label =
+        typeof toolArgs.label === 'string' && toolArgs.label.trim()
+          ? toolArgs.label.trim()
+          : 'วิเคราะห์และสรุปประชุม';
+      const baselineSummaryUpdatedAt =
+        typeof toolArgs.baselineSummaryUpdatedAt === 'string'
+          ? toolArgs.baselineSummaryUpdatedAt
+          : meeting.summaryUpdatedAt || null;
+      const runnerPref = toolArgs.runner || 'auto';
+      const detectedAgyCli = this.getCachedAgyCli({ force: false });
+
+      if (runnerPref !== 'conversation_service' && detectedAgyCli) {
+        const agyModel =
+          typeof toolArgs.model === 'string' && toolArgs.model.trim()
+            ? toolArgs.model.trim()
+            : config.agyCliModel || '';
+        const job = {
+          meetingId: meeting.id,
+          conversationId: undefined,
+          runner: 'agy_cli',
           title: chatTitle,
-          model: chosenModel,
-          tags: ['along-meeting'],
-        },
-        {
-          env: this.conversationEnv,
-          fetchImpl: this.fetchImpl,
-        }
-      );
+          label,
+          progressMessage: 'กำลังเชื่อมต่อ Antigravity CLI (agy)...',
+          logs: [],
+          baselineSummaryUpdatedAt,
+          startedAt: Date.now(),
+          status: 'running',
+          runState: 'RUN_STATE_RUNNING',
+          needsAuth: false,
+          idleChecks: 0,
+          error: null,
+        };
+        this.bgJobs.set(meeting.id, job);
 
-      const job = {
-        meetingId: meeting.id,
-        conversationId: created.conversationId,
-        title: created.title || chatTitle,
-        label:
-          typeof toolArgs.label === 'string' && toolArgs.label.trim()
-            ? toolArgs.label.trim()
-            : 'วิเคราะห์และสรุปประชุม',
-        baselineSummaryUpdatedAt:
-          typeof toolArgs.baselineSummaryUpdatedAt === 'string'
-            ? toolArgs.baselineSummaryUpdatedAt
-            : meeting.summaryUpdatedAt || null,
-        startedAt: Date.now(),
-        status: 'running',
-        runState: created.runState || 'RUN_STATE_RUNNING',
-        idleChecks: 0,
-        error: null,
-      };
-      this.bgJobs.set(meeting.id, job);
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Started background conversation "${job.title}" (${created.conversationId})`,
+        const startedInfo = this.agyRunner.startJob({
+          meetingId: meeting.id,
+          projectPath,
+          prompt: toolArgs.prompt,
+          model: agyModel,
+          binaryPath: detectedAgyCli,
+          onProgress: (msg) => {
+            if (this.bgJobs.get(meeting.id) === job && job.status === 'running') {
+              job.progressMessage = msg;
+            }
           },
-        ],
-        structuredContent: {
-          ok: true,
+          onLog: (entry) => {
+            if (this.bgJobs.get(meeting.id) === job) {
+              this._appendBgJobLog(job, entry);
+            }
+          },
+          onExit: (res) => {
+            if (this.bgJobs.get(meeting.id) !== job) return;
+            if (res.cancelled) {
+              this.bgJobs.delete(meeting.id);
+              return;
+            }
+            let latestSummaryUpdatedAt = null;
+            try {
+              const latest = getMeeting(projectPath, meeting.id, { includeContent: false });
+              latestSummaryUpdatedAt = latest?.summaryUpdatedAt || null;
+            } catch {
+              // ignore disk read error on exit
+            }
+            if (latestSummaryUpdatedAt && latestSummaryUpdatedAt !== job.baselineSummaryUpdatedAt) {
+              this.bgJobs.delete(meeting.id);
+              return;
+            }
+            job.status = 'stopped';
+            job.runState = 'RUN_STATE_IDLE';
+            job.needsAuth = Boolean(res.needsAuth);
+            if (res.timedOut) {
+              job.error =
+                'Antigravity CLI (agy) ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกสรุป — สามารถกดลองใหม่ได้';
+            } else if (res.needsAuth) {
+              job.error =
+                'Antigravity CLI (agy) ยังไม่ได้ล็อกอิน — กดปุ่ม "ล็อกอิน agy" เพื่อเข้าสู่ระบบครั้งเดียว แล้วลองใหม่';
+            } else if (res.error) {
+              const shortErr = String(res.error).replace(/\s+/g, ' ').slice(0, 260);
+              job.error = `Antigravity CLI (agy) หยุดทำงานก่อนบันทึกสรุป: ${shortErr}`;
+            } else {
+              job.error =
+                'Antigravity CLI (agy) ทำงานเสร็จแล้วแต่ยังไม่พบสรุปประชุมใหม่ — ตรวจสอบว่าเชื่อมปลั๊กอิน along-meeting แล้วหรือกดลองใหม่';
+            }
+            this._appendBgJobLog(job, {
+              level: 'error',
+              message: job.error,
+            });
+          },
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Started agy CLI background job "${job.title}" (model=${startedInfo.model})`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            runner: 'agy_cli',
+            title: job.title,
+            runState: job.runState,
+            job: this._serializeBgJob(job),
+          },
+        };
+      }
+
+      if (runnerPref !== 'agy_cli' && isConversationServiceConfigured(this.conversationEnv)) {
+        const created = await createBackgroundConversation(
+          {
+            prompt: toolArgs.prompt,
+            title: chatTitle,
+            model: chosenModel,
+            tags: ['along-meeting'],
+          },
+          {
+            env: this.conversationEnv,
+            fetchImpl: this.fetchImpl,
+          }
+        );
+
+        const job = {
+          meetingId: meeting.id,
           conversationId: created.conversationId,
-          title: job.title,
-          runState: job.runState,
-          job: this._serializeBgJob(job),
+          runner: 'conversation_service',
+          title: created.title || chatTitle,
+          label,
+          progressMessage: null,
+          baselineSummaryUpdatedAt,
+          startedAt: Date.now(),
+          status: 'running',
+          runState: created.runState || 'RUN_STATE_RUNNING',
+          needsAuth: false,
+          idleChecks: 0,
+          error: null,
+        };
+        this.bgJobs.set(meeting.id, job);
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Started background conversation "${job.title}" (${created.conversationId})`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            runner: 'conversation_service',
+            conversationId: created.conversationId,
+            title: job.title,
+            runState: job.runState,
+            job: this._serializeBgJob(job),
+          },
+        };
+      }
+
+      throw new Error(
+        'ยังไม่พบ Antigravity CLI (agy) ในเครื่อง — กดปุ่ม "ติดตั้ง & ล็อกอิน agy" เพื่อรันวิเคราะห์อัตโนมัติโดยไม่ต้องเปิดแชท'
+      );
+    }
+
+    if (toolName === 'app_meeting_setup_agy') {
+      const action = toolArgs.action || 'auto';
+      this._agyCliCache = undefined;
+      this._agyCliCacheAt = 0;
+      const detectedAgyCli = this.getCachedAgyCli({ force: true });
+
+      if (action === 'check') {
+        const snapshot = this.buildSnapshot({
+          projectPath: toolArgs.projectPath,
+          meetingId: toolArgs.meetingId,
+          refreshEnv: true,
+        });
+        const ready = Boolean(snapshot.environment.agyCliReady);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: ready
+                ? `Antigravity CLI (agy) ready at ${snapshot.environment.agyCliPath}`
+                : 'Antigravity CLI (agy) not found',
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            launched: false,
+            mode: 'check',
+            agyCliReady: ready,
+            agyCliPath: snapshot.environment.agyCliPath || null,
+            command: null,
+            message: ready
+              ? `พบ agy CLI พร้อมใช้งานแล้ว (${snapshot.environment.agyCliPath})`
+              : 'ยังไม่พบ agy CLI ในเครื่อง — กด "ติดตั้ง & ล็อกอิน agy" เพื่อติดตั้งใน 1 ขั้นตอน',
+            snapshot,
+          },
+        };
+      }
+
+      const setupRes = await this.agySetupFn({
+        binaryPath: detectedAgyCli,
+        mode: action === 'login' ? 'login' : action === 'install_and_login' ? 'install_and_login' : 'auto',
+      });
+      const snapshot = this.buildSnapshot({
+        projectPath: toolArgs.projectPath,
+        meetingId: toolArgs.meetingId,
+        refreshEnv: true,
+      });
+      return {
+        content: [{ type: 'text', text: setupRes.message || 'Launched agy CLI setup' }],
+        structuredContent: {
+          ...setupRes,
+          agyCliReady: Boolean(snapshot.environment.agyCliReady),
+          agyCliPath: snapshot.environment.agyCliPath || null,
+          snapshot,
         },
       };
     }
@@ -1388,7 +1652,10 @@ export class MeetingService {
         existing?.conversationId ||
         '';
 
+      let killedProcess = false;
       if (toolArgs.meetingId) {
+        const agyCancel = this.agyRunner.cancelJob(toolArgs.meetingId);
+        killedProcess = Boolean(agyCancel.killedProcess);
         this.bgJobs.delete(toolArgs.meetingId);
         if (this.transcriber.getJob(toolArgs.meetingId)?.engine === 'antigravity_native') {
           this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
@@ -1397,7 +1664,7 @@ export class MeetingService {
 
       let deletedConversation = false;
       let deleteError = null;
-      if (targetConvId && isConversationServiceConfigured(this.conversationEnv)) {
+      if (!killedProcess && targetConvId && isConversationServiceConfigured(this.conversationEnv)) {
         try {
           await deleteConversation(targetConvId, {
             env: this.conversationEnv,
@@ -1417,14 +1684,17 @@ export class MeetingService {
         content: [
           {
             type: 'text',
-            text: deletedConversation
-              ? `Cancelled background job and deleted conversation ${targetConvId}`
-              : 'Cancelled background job tracking',
+            text: killedProcess
+              ? `Cancelled agy CLI process for meeting ${toolArgs.meetingId}`
+              : deletedConversation
+                ? `Cancelled background job and deleted conversation ${targetConvId}`
+                : 'Cancelled background job tracking',
           },
         ],
         structuredContent: {
           ok: true,
           cancelled: true,
+          killedProcess,
           deletedConversation,
           conversationId: targetConvId || null,
           deleteError,

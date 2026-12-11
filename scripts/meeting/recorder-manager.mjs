@@ -5,10 +5,12 @@ import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   detectAudioConverter,
+  detectFfprobe,
   detectWhisperBinary,
   detectWhisperModel,
   getNativeRecorderPath,
   getNativeRecorderSourcePath,
+  isLiveRecordingSupportedPlatform,
   loadMeetingConfig,
 } from './meeting-config.mjs';
 import {
@@ -19,17 +21,46 @@ import {
   updateMeetingMeta,
 } from './meeting-store.mjs';
 
-export function compileNativeRecorderIfNeeded({ force = false } = {}) {
-  if (process.platform !== 'darwin') {
+export function compileNativeRecorderIfNeeded({ force = false, platform = process.platform } = {}) {
+  if (!isLiveRecordingSupportedPlatform(platform)) {
     return {
       ok: false,
       skipped: true,
-      reason: 'Native Swift recorder is macOS-only; other platforms support audio file import.',
+      reason: 'Native live recorder is supported on macOS and Windows; other platforms support audio file import.',
     };
   }
 
-  const binPath = getNativeRecorderPath();
-  const srcPath = getNativeRecorderSourcePath();
+  const binPath = getNativeRecorderPath(platform);
+  const srcPath = getNativeRecorderSourcePath(platform);
+
+  if (platform === 'win32') {
+    if (!force && fs.existsSync(binPath)) {
+      return { ok: true, cached: true, binaryPath: binPath };
+    }
+    if (!fs.existsSync(srcPath)) {
+      return { ok: false, reason: `Windows recorder source not found: ${srcPath}` };
+    }
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    const res = spawnSync(
+      'go',
+      ['build', '-trimpath', '-ldflags=-s -w -H=windowsgui', '-o', binPath, '.'],
+      {
+        cwd: srcPath,
+        encoding: 'utf-8',
+        timeout: 120000,
+        windowsHide: true,
+        env: { ...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: 'amd64' },
+      }
+    );
+    if (res.status !== 0 || !fs.existsSync(binPath)) {
+      return {
+        ok: false,
+        reason: (res.stderr || res.stdout || 'Windows recorder binary missing and Go compiler not available').trim(),
+      };
+    }
+    return { ok: true, cached: false, binaryPath: binPath };
+  }
+
   if (!fs.existsSync(srcPath)) {
     return { ok: false, reason: `Swift source not found: ${srcPath}` };
   }
@@ -80,12 +111,26 @@ export function compileNativeRecorderIfNeeded({ force = false } = {}) {
   return { ok: true, cached: false, binaryPath: binPath };
 }
 
-export function probeAudioDurationSec(filePath) {
-  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/afinfo')) {
-    const res = spawnSync('/usr/bin/afinfo', [filePath], { encoding: 'utf-8', timeout: 5000 });
-    if (res.status === 0 && res.stdout) {
+export function probeAudioDurationSec(filePath, { pluginDataDir, platform = process.platform, ffprobePath, spawnSyncFn = spawnSync } = {}) {
+  if (platform === 'darwin' && fs.existsSync('/usr/bin/afinfo')) {
+    const res = spawnSyncFn('/usr/bin/afinfo', [filePath], { encoding: 'utf-8', timeout: 5000 });
+    if (res && res.status === 0 && res.stdout) {
       const m = res.stdout.match(/estimated duration:\s*([0-9.]+)\s*sec/i);
       if (m) return Math.round(Number(m[1]) * 10) / 10;
+    }
+  }
+  const probeBin = ffprobePath !== undefined ? ffprobePath : detectFfprobe(pluginDataDir, platform);
+  if (probeBin) {
+    const res = spawnSyncFn(
+      probeBin,
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+      { encoding: 'utf-8', timeout: 5000, windowsHide: true }
+    );
+    if (res && res.status === 0 && res.stdout) {
+      const secs = Number(String(res.stdout).trim());
+      if (Number.isFinite(secs) && secs > 0) {
+        return Math.round(secs * 10) / 10;
+      }
     }
   }
   // WAV header fallback
@@ -105,8 +150,8 @@ export function probeAudioDurationSec(filePath) {
   return 0;
 }
 
-export function convertToWhisperWav(inputPath, outputWavPath) {
-  const conv = detectAudioConverter();
+export function convertToWhisperWav(inputPath, outputWavPath, { pluginDataDir } = {}) {
+  const conv = detectAudioConverter(pluginDataDir);
   if (!conv) {
     return { ok: false, reason: 'No audio converter (afconvert / ffmpeg) found on this machine.' };
   }
@@ -124,7 +169,7 @@ export function convertToWhisperWav(inputPath, outputWavPath) {
   const res = spawnSync(
     conv.path,
     ['-y', '-i', inputPath, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', outputWavPath],
-    { encoding: 'utf-8', timeout: 120000 }
+    { encoding: 'utf-8', timeout: 120000, windowsHide: true }
   );
   if (res.status !== 0 || !fs.existsSync(outputWavPath)) {
     return { ok: false, reason: (res.stderr || res.stdout || 'ffmpeg failed').trim() };
@@ -194,22 +239,27 @@ export class RecorderManager {
       return this._envCache;
     }
     const config = loadMeetingConfig(this.pluginDataDir);
-    const binPath = getNativeRecorderPath();
+    const supported = isLiveRecordingSupportedPlatform(process.platform);
+    const binPath = getNativeRecorderPath(process.platform);
     const binaryExists = fs.existsSync(binPath);
     const whisperBin = detectWhisperBinary(config.whisperBinaryPath, this.pluginDataDir);
     const whisperModel = detectWhisperModel(this.pluginDataDir, config.whisperModelPath);
-    const converter = detectAudioConverter();
+    const converter = detectAudioConverter(this.pluginDataDir);
 
     let permissions = {
       platform: process.platform,
       arch: process.arch,
-      micPermission: process.platform === 'darwin' ? 'unknown' : 'unsupported',
-      screenPermission: false,
+      micPermission: supported ? 'unknown' : 'unsupported',
+      screenPermission: process.platform === 'win32',
       devices: [],
     };
 
-    if (process.platform === 'darwin' && binaryExists) {
-      const res = spawnSync(binPath, ['--check-permissions'], { encoding: 'utf-8', timeout: 5000 });
+    if (supported && binaryExists) {
+      const res = spawnSync(binPath, ['--check-permissions'], {
+        encoding: 'utf-8',
+        timeout: 5000,
+        windowsHide: true,
+      });
       if (res.status === 0 && res.stdout) {
         try {
           permissions = JSON.parse(res.stdout.trim().split(/\r?\n/).pop() || '{}');
@@ -222,8 +272,8 @@ export class RecorderManager {
     const result = {
       platform: process.platform,
       arch: process.arch,
-      liveRecordingSupported: process.platform === 'darwin',
-      nativeRecorderReady: process.platform === 'darwin' && binaryExists,
+      liveRecordingSupported: supported,
+      nativeRecorderReady: supported && binaryExists,
       nativeRecorderPath: binPath,
       permissions,
       whisperReady: Boolean(whisperBin && whisperModel),
@@ -237,30 +287,40 @@ export class RecorderManager {
   }
 
   requestPermissions() {
-    if (process.platform !== 'darwin') {
+    if (!isLiveRecordingSupportedPlatform(process.platform)) {
       return this.checkEnvironment({ force: true });
     }
     const compiled = compileNativeRecorderIfNeeded();
     if (!compiled.ok) {
       throw new Error(`Could not prepare native recorder: ${compiled.reason}`);
     }
-    spawnSync(getNativeRecorderPath(), ['--request-permissions'], {
+    spawnSync(getNativeRecorderPath(process.platform), ['--request-permissions'], {
       encoding: 'utf-8',
       timeout: 15000,
+      windowsHide: true,
     });
     return this.checkEnvironment({ force: true });
   }
 
   openSystemSettings(pane = 'screen') {
-    if (process.platform !== 'darwin') {
-      return { opened: false, reason: 'Only supported on macOS.' };
+    if (process.platform === 'darwin') {
+      const url =
+        pane === 'mic'
+          ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+          : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+      const res = spawnSync('/usr/bin/open', [url], { encoding: 'utf-8', timeout: 5000 });
+      return { opened: res.status === 0, url };
     }
-    const url =
-      pane === 'mic'
-        ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
-        : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
-    const res = spawnSync('/usr/bin/open', [url], { encoding: 'utf-8', timeout: 5000 });
-    return { opened: res.status === 0, url };
+    if (process.platform === 'win32') {
+      const url = pane === 'mic' ? 'ms-settings:privacy-microphone' : 'ms-settings:sound';
+      const res = spawnSync('cmd.exe', ['/c', 'start', '', url], {
+        encoding: 'utf-8',
+        timeout: 5000,
+        windowsHide: true,
+      });
+      return { opened: res.status === 0, url };
+    }
+    return { opened: false, reason: 'Only supported on macOS and Windows.' };
   }
 
   getRecordingStatus() {
@@ -317,15 +377,15 @@ export class RecorderManager {
     if (this.active && (this.active.state === 'recording' || this.active.state === 'paused')) {
       throw new Error(`Already recording meeting "${this.active.title}" (${this.active.meetingId}). Stop it first.`);
     }
-    if (process.platform !== 'darwin') {
+    if (!isLiveRecordingSupportedPlatform(process.platform)) {
       throw new Error(
-        'Live recording is currently macOS-first. On Windows/Linux, please use "Import Audio File" to transcribe and summarize recordings.'
+        'Live recording is supported on macOS and Windows. On Linux, please use "Import Audio File" to transcribe and summarize recordings.'
       );
     }
 
     const compiled = compileNativeRecorderIfNeeded();
     if (!compiled.ok) {
-      throw new Error(`Failed to compile macOS audio recorder: ${compiled.reason}`);
+      throw new Error(`Failed to prepare native audio recorder: ${compiled.reason}`);
     }
 
     const nowIso = new Date().toISOString();
@@ -401,7 +461,7 @@ export class RecorderManager {
     const canMuteMic = source === 'both' || source === 'mic';
     const initialMicMuted = Boolean(startMicMuted && canMuteMic);
 
-    const binPath = getNativeRecorderPath();
+    const binPath = getNativeRecorderPath(process.platform);
     const spawnArgs = [
       '--record',
       '--output-dir',
@@ -418,7 +478,7 @@ export class RecorderManager {
     if (initialMicMuted) {
       spawnArgs.push('--start-mic-muted');
     }
-    const proc = spawn(binPath, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawn(binPath, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
     const state = {
       proc,
@@ -665,7 +725,13 @@ export class RecorderManager {
         } catch {
           // ignore
         }
-        readyReject(new Error('Timed out waiting for macOS audio recorder to start (check Microphone/Screen permissions).'));
+        readyReject(
+          new Error(
+            process.platform === 'win32'
+              ? 'Timed out waiting for Windows audio recorder to start (check Microphone privacy settings and active audio devices).'
+              : 'Timed out waiting for macOS audio recorder to start (check Microphone/Screen permissions).'
+          )
+        );
       }
     }, 10000);
 
@@ -863,14 +929,17 @@ export class RecorderManager {
     const wavPath = path.join(session.audioDir, wavName);
     let whisperWavFile = null;
     if (ext === '.wav') {
-      const conv = convertToWhisperWav(savedImportPath, wavPath);
+      const conv = convertToWhisperWav(savedImportPath, wavPath, { pluginDataDir: this.pluginDataDir });
       whisperWavFile = conv.ok ? wavName : savedImportName;
     } else {
-      const conv = convertToWhisperWav(savedImportPath, wavPath);
+      const conv = convertToWhisperWav(savedImportPath, wavPath, { pluginDataDir: this.pluginDataDir });
       if (conv.ok) whisperWavFile = wavName;
     }
 
-    const durationSec = probeAudioDurationSec(whisperWavFile ? path.join(session.audioDir, whisperWavFile) : savedImportPath);
+    const durationSec = probeAudioDurationSec(
+      whisperWavFile ? path.join(session.audioDir, whisperWavFile) : savedImportPath,
+      { pluginDataDir: this.pluginDataDir }
+    );
 
     const chunk = {
       chunkIndex,

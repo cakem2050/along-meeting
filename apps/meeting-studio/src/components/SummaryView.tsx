@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertIcon,
   ArrowUpRightIcon,
@@ -11,6 +11,7 @@ import {
 } from './Icons';
 import { MarkdownView } from './MarkdownView';
 import type {
+  BackgroundJobLog,
   MeetingItem,
   MeetingSnapshot,
   TranscriptionJob,
@@ -20,11 +21,15 @@ export interface BgAgentJobState {
   meetingId: string;
   label: string;
   title?: string;
+  runner?: 'agy_cli' | 'conversation_service';
+  progressMessage?: string | null;
+  logs?: BackgroundJobLog[];
   baselineSummaryUpdatedAt: string | null;
   conversationId?: string;
   target?: 'current' | 'new';
   startedAt: number;
   status?: 'running' | 'stopped';
+  needsAuth?: boolean;
   error?: string | null;
 }
 
@@ -34,6 +39,8 @@ export interface SummaryViewProps {
   transcriptionJob: TranscriptionJob | null | undefined;
   bgAgentJob: BgAgentJobState | null;
   canAutoDispatchBackground?: boolean;
+  agyCliReady?: boolean;
+  agySetupPending?: boolean;
   selectedEngine: string;
   summaryTemplate: string;
   showReanalyze: boolean;
@@ -57,6 +64,7 @@ export interface SummaryViewProps {
   onDismissError?: () => void;
   onCancelBgJob?: () => void;
   onRetryInBackground?: () => void;
+  onSetupAgy?: (action: 'auto' | 'login' | 'check') => void;
   onJumpToTimestamp: (seconds: number) => void;
   onCopyText: (text: string, toastMessage: string) => void;
   onExportPdf?: (meeting: MeetingItem, includeTranscript: boolean) => void;
@@ -67,14 +75,14 @@ export interface SummaryViewProps {
 
 const ENGINE_OPTIONS = [
   {
-    id: 'local_whisper',
-    label: 'Offline Whisper',
-    hint: 'ถอดเสียงออฟไลน์บนเครื่อง (ส่วนตัว 100%) แล้วสรุปในขั้นถัดไป',
-  },
-  {
     id: 'antigravity_native',
     label: 'Antigravity Native',
     hint: 'วิเคราะห์ไฟล์เสียงและสร้างเอกสารสรุปจบในขั้นตอนเดียว',
+  },
+  {
+    id: 'local_whisper',
+    label: 'Offline Whisper',
+    hint: 'ถอดเสียงออฟไลน์บนเครื่อง (ส่วนตัว 100%) แล้วสรุปในขั้นถัดไป',
   },
   {
     id: 'gemini_api',
@@ -100,12 +108,22 @@ function normalizePriorityTone(priority?: string): 'high' | 'normal' | null {
   return 'normal';
 }
 
+function formatLogTime(iso?: string): string {
+  if (!iso) return '--:--:--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19) || '--:--:--';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function SummaryView({
   meeting,
   templates,
   transcriptionJob,
   bgAgentJob,
   canAutoDispatchBackground = true,
+  agyCliReady = false,
+  agySetupPending = false,
   selectedEngine,
   summaryTemplate,
   showReanalyze,
@@ -125,6 +143,7 @@ export function SummaryView({
   onDismissError,
   onCancelBgJob,
   onRetryInBackground,
+  onSetupAgy,
   onJumpToTimestamp,
   onCopyText,
   onExportPdf,
@@ -132,19 +151,37 @@ export function SummaryView({
   formatDateTime,
   formatTime,
 }: SummaryViewProps) {
-  const [copiedKey, setCopiedKey] = useState<'summary' | 'actions' | 'prompt' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'summary' | 'actions' | 'prompt' | 'bglog' | null>(null);
   const [checkedActions, setCheckedActions] = useState<Record<number, boolean>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [showBgLogs, setShowBgLogs] = useState(false);
   const [includeTranscriptInPdf, setIncludeTranscriptInPdf] = useState(false);
+  const bgLogListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setCheckedActions({});
     setCopiedKey(null);
     setAdvancedOpen(false);
+    setShowBgLogs(false);
     setIncludeTranscriptInPdf(Boolean(meeting.pdfReportIncludesTranscript));
   }, [meeting.id, meeting.pdfReportIncludesTranscript]);
 
-  const handleCopy = (key: 'summary' | 'actions' | 'prompt', text: string, toastMsg: string) => {
+  useEffect(() => {
+    setShowBgLogs(false);
+  }, [bgAgentJob?.startedAt]);
+
+  const bgLogs = bgAgentJob?.logs ?? [];
+
+  useEffect(() => {
+    if (!showBgLogs || !bgLogListRef.current) return;
+    bgLogListRef.current.scrollTop = bgLogListRef.current.scrollHeight;
+  }, [showBgLogs, bgLogs.length]);
+
+  const handleCopy = (
+    key: 'summary' | 'actions' | 'prompt' | 'bglog',
+    text: string,
+    toastMsg: string
+  ) => {
     onCopyText(text, toastMsg);
     setCopiedKey(key);
     window.setTimeout(() => {
@@ -220,6 +257,92 @@ export function SummaryView({
     Boolean(activeJob && activeJob.status === 'running') &&
     !progressInsideActionBar &&
     !progressInsideEmptyStage;
+
+  const bgLogsText = bgLogs
+    .map(
+      (entry) =>
+        `[${formatLogTime(entry.ts)}] [${entry.level.toUpperCase()}] ${entry.message}${entry.detail ? ` — ${entry.detail}` : ''}`
+    )
+    .join('\n');
+
+  const canToggleBgLogs = Boolean(
+    isBgForThisMeeting && bgAgentJob && (bgLogs.length > 0 || bgAgentJob.runner === 'agy_cli')
+  );
+
+  const renderBgLogPanel = () => {
+    if (!showBgLogs) return null;
+    return (
+      <div className="ms-bg-log-panel" aria-label="บันทึกความคืบหน้า Antigravity CLI">
+        <div className="ms-bg-log-head">
+          <span className="ms-bg-log-title">
+            บันทึกความคืบหน้า ({bgLogs.length})
+          </span>
+          {bgLogs.length > 0 && (
+            <button
+              type="button"
+              className="ms-link-btn"
+              onClick={() => handleCopy('bglog', bgLogsText, 'คัดลอก Log แล้ว')}
+            >
+              {copiedKey === 'bglog' ? 'คัดลอกแล้ว' : 'คัดลอก Log'}
+            </button>
+          )}
+        </div>
+        <div ref={bgLogListRef} className="ms-bg-log-list">
+          {bgLogs.length === 0 ? (
+            <div className="ms-bg-log-empty">กำลังรอข้อมูลความคืบหน้าจาก agy CLI...</div>
+          ) : (
+            bgLogs.map((entry, idx) => (
+              <div key={`${entry.ts}-${idx}`} className={`ms-bg-log-row level-${entry.level}`}>
+                <span className="ms-bg-log-ts">{formatLogTime(entry.ts)}</span>
+                <span className={`ms-bg-log-dot level-${entry.level}`} aria-hidden="true" />
+                <span className="ms-bg-log-msg">
+                  {entry.message}
+                  {entry.detail && <span className="ms-bg-log-detail"> · {entry.detail}</span>}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderAgySetupNotice = (centered = false) => (
+    <div
+      className={`ms-agy-setup-note ${centered ? 'centered' : ''}`}
+      role="note"
+    >
+      <p className="ms-sidebar-hint" style={{ margin: 0 }}>
+        {agySetupPending
+          ? 'กำลังรอการติดตั้งและล็อกอิน agy CLI ใน Terminal — เมื่อเสร็จแล้วแอปจะตรวจจับอัตโนมัติ หรือกดตรวจสอบสถานะด้านล่าง'
+          : 'ติดตั้ง agy CLI ครั้งเดียวเพื่อสั่งวิเคราะห์และสรุปจากหน้านี้ได้ทันทีโดยไม่ต้องเปิดแชท (หรือกดปุ่มหลักเพื่อคัดลอก Prompt สำรอง)'}
+      </p>
+      {onSetupAgy && (
+        <div className="ms-agy-setup-actions">
+          <button
+            type="button"
+            className="ms-btn sm primary"
+            disabled={busyAction === 'setup_agy'}
+            onClick={() => onSetupAgy(agyCliReady ? 'login' : 'auto')}
+          >
+            {busyAction === 'setup_agy'
+              ? 'กำลังเปิด Terminal...'
+              : agyCliReady
+                ? 'ล็อกอิน agy'
+                : 'ติดตั้ง & ล็อกอิน agy'}
+          </button>
+          <button
+            type="button"
+            className="ms-btn sm"
+            disabled={busyAction === 'setup_agy'}
+            onClick={() => onSetupAgy('check')}
+          >
+            ตรวจสอบสถานะ
+          </button>
+        </div>
+      )}
+    </div>
+  );
 
   const renderProgress = (standalone = false) => {
     if (!activeJob || (isBgForThisMeeting && activeJob.status === 'ready_for_agent')) {
@@ -557,12 +680,7 @@ export function SummaryView({
             </>
           )}
 
-          {showGlobalSidebarHint && (
-            <p className="ms-sidebar-hint" role="note">
-              เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ — กดปุ่มเพื่อคัดลอก Prompt
-              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ
-            </p>
-          )}
+          {showGlobalSidebarHint && renderAgySetupNotice(false)}
 
           {renderProgress()}
         </section>
@@ -579,14 +697,39 @@ export function SummaryView({
             role="alert"
             aria-label="สถานะ Background Agent"
           >
-            <AlertIcon size={14} />
-            <span className="ms-bg-agent-stopped-text">
-              {bgAgentJob.error ||
-                `แชท Background${bgAgentJob.title ? ` "${bgAgentJob.title}"` : ''} หยุดทำงานโดยยังไม่ได้บันทึกสรุป — ลองเปิดดูแชทในแถบซ้ายหรือกดลองใหม่`}
-            </span>
-            <button type="button" className="ms-link-btn" onClick={onDismissBgJob}>
-              ซ่อน
-            </button>
+            <div className="ms-bg-agent-stopped-row">
+              <AlertIcon size={14} />
+              <span className="ms-bg-agent-stopped-text">
+                {bgAgentJob.error ||
+                  `แชท Background${bgAgentJob.title ? ` "${bgAgentJob.title}"` : ''} หยุดทำงานโดยยังไม่ได้บันทึกสรุป — ลองเปิดดูแชทในแถบซ้ายหรือกดลองใหม่`}
+              </span>
+              <span className="ms-bg-agent-stopped-actions">
+                {canToggleBgLogs && (
+                  <button
+                    type="button"
+                    className="ms-link-btn"
+                    aria-expanded={showBgLogs}
+                    onClick={() => setShowBgLogs((v) => !v)}
+                  >
+                    {showBgLogs ? 'ซ่อน Log' : `ดู Log${bgLogs.length > 0 ? ` (${bgLogs.length})` : ''}`}
+                  </button>
+                )}
+                {bgAgentJob.needsAuth && onSetupAgy && (
+                  <button
+                    type="button"
+                    className="ms-btn sm primary"
+                    disabled={busyAction === 'setup_agy'}
+                    onClick={() => onSetupAgy('login')}
+                  >
+                    ล็อกอิน agy
+                  </button>
+                )}
+                <button type="button" className="ms-link-btn" onClick={onDismissBgJob}>
+                  ซ่อน
+                </button>
+              </span>
+            </div>
+            {renderBgLogPanel()}
           </div>
         ) : (
           <div
@@ -598,25 +741,41 @@ export function SummaryView({
               <span className="ms-bg-agent-copy">
                 <span className="ms-status-dot live" aria-hidden="true" />
                 <span>
-                  {bgAgentJob.target === 'current'
-                    ? 'กำลังวิเคราะห์และสรุปในแชทปัจจุบัน — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'
-                    : bgAgentJob.title
-                      ? `กำลังวิเคราะห์และสรุปในแชท "${bgAgentJob.title}" — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ`
-                      : 'กำลังวิเคราะห์และสรุปใน Background — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'}
+                  {bgAgentJob.runner === 'agy_cli'
+                    ? bgAgentJob.progressMessage ||
+                      'กำลังวิเคราะห์และสรุปผ่าน agy CLI — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'
+                    : bgAgentJob.target === 'current'
+                      ? 'กำลังวิเคราะห์และสรุปในแชทปัจจุบัน — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'
+                      : bgAgentJob.title
+                        ? `กำลังวิเคราะห์และสรุปในแชท "${bgAgentJob.title}" — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ`
+                        : 'กำลังวิเคราะห์และสรุปใน Background — หน้าจอจะอัปเดตอัตโนมัติเมื่อเสร็จ'}
                 </span>
               </span>
-              <button
-                type="button"
-                className="ms-link-btn ms-cancel-link-btn"
-                disabled={busyAction === 'cancel_bg_job'}
-                onClick={onCancelBgJob || onDismissBgJob}
-              >
-                {busyAction === 'cancel_bg_job' ? 'กำลังยกเลิก...' : 'ยกเลิก'}
-              </button>
+              <span className="ms-bg-agent-head-actions">
+                {canToggleBgLogs && (
+                  <button
+                    type="button"
+                    className="ms-link-btn"
+                    aria-expanded={showBgLogs}
+                    onClick={() => setShowBgLogs((v) => !v)}
+                  >
+                    {showBgLogs ? 'ซ่อน Log' : `ดู Log${bgLogs.length > 0 ? ` (${bgLogs.length})` : ''}`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ms-link-btn ms-cancel-link-btn"
+                  disabled={busyAction === 'cancel_bg_job'}
+                  onClick={onCancelBgJob || onDismissBgJob}
+                >
+                  {busyAction === 'cancel_bg_job' ? 'กำลังยกเลิก...' : 'ยกเลิก'}
+                </button>
+              </span>
             </div>
             <div className="ms-progress-track">
               <div className="ms-progress-fill indeterminate" />
             </div>
+            {renderBgLogPanel()}
           </div>
         )
       )}
@@ -686,12 +845,7 @@ export function SummaryView({
             </button>
           </div>
 
-          {showGlobalSidebarHint && (
-            <p className="ms-sidebar-hint ms-sidebar-hint-centered" role="note">
-              เปิดจากแถบซ้ายยังไม่รองรับสั่ง Antigravity อัตโนมัติ — กดปุ่มเพื่อคัดลอก Prompt
-              ไปวางในแชท หรือเปิดผ่าน Side Pane (+) ในหน้าแชทเพื่อส่งเข้าแชทปัจจุบันอัตโนมัติ
-            </p>
-          )}
+          {showGlobalSidebarHint && renderAgySetupNotice(true)}
 
           <div className="ms-empty-footer">
             <button

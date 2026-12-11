@@ -126,7 +126,7 @@ export function startMeetingMcpServer() {
                 uri: MEETING_STUDIO_URI,
                 name: 'Along Meeting',
                 description:
-                  'Interactive Along Meeting MCP App for macOS dual-channel recording, audio import, live bookmarks, offline/native transcription, and multi-template summarization.',
+                  'Interactive Along Meeting MCP App for macOS & Windows dual-channel recording, audio import, live bookmarks, offline/native transcription, and multi-template summarization.',
                 mimeType: 'text/html;profile=mcp-app',
                 _meta: {
                   ui: {
