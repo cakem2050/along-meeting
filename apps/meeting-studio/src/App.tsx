@@ -234,7 +234,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
       return;
     }
 
-    const mcpApp = new McpApp({ name: 'Along Meeting', version: '2.1.0' }, {});
+    const mcpApp = new McpApp({ name: 'Along Meeting', version: __ALONG_MEETING_VERSION__ }, {});
     appRef.current = mcpApp as unknown as HostAppLike;
 
     mcpApp.ontoolinput = () => setLoading(true);

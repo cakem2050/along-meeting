@@ -24,6 +24,14 @@
   </p>
 </div>
 
+### ติดตั้งด่วนใน 1 คำสั่ง (คลิกปุ่ม Copy มุมขวาบนเพื่อวางรันได้ทันที)
+
+```bash
+agy plugin install https://github.com/cakem2050/along-meeting
+```
+
+> ยังไม่มี `agy` CLI? ดูคำสั่งติดตั้ง `agy` แบบ 1 คลิก และวิธีติดตั้งแบบ Manual ได้ที่ [คู่มือการติดตั้ง (Installation & Setup)](#คู่มือการติดตั้ง-installation--setup)
+
 ---
 
 ## สารบัญ (Table of Contents)
@@ -94,30 +102,72 @@
 
 ## คู่มือการติดตั้ง (Installation & Setup)
 
-### 1. เชื่อมต่อ Plugin เข้ากับ Antigravity (Zero-Setup)
+### 1. ติดตั้ง Plugin ผ่าน `agy` CLI (แนะนำ — 1 คำสั่งจบ)
 
-Clone หรือวางโฟลเดอร์ `along-meeting` ไว้บนเครื่อง แล้วสร้าง Symlink (หรือคัดลอกโฟลเดอร์) ไปยังไดเรกทอรี Plugins ของ Antigravity:
+คลิกปุ่ม **Copy** มุมขวาบนของกล่องคำสั่งด้านล่างแล้ววางรันใน Terminal (macOS/Linux) หรือ PowerShell (Windows) ได้ทันที:
 
 ```bash
-# macOS / Linux
-mkdir -p ~/.gemini/config/plugins
-ln -s /path/to/along-meeting ~/.gemini/config/plugins/along-meeting
+agy plugin install https://github.com/cakem2050/along-meeting
 ```
+
+> **ยังไม่มี `agy` CLI บนเครื่อง?** รันคำสั่งติดตั้ง `agy` CLI ด้านล่าง 1 ครั้งก่อน แล้วจึงรันคำสั่ง `agy plugin install` ข้างต้น:
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+```
+
+**Windows (PowerShell):**
 
 ```powershell
-# Windows (PowerShell) — คัดลอกโฟลเดอร์หรือสร้าง Junction ไปที่ไดเรกทอรี Plugins
-New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null
-New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\along-meeting" -Target "C:\path\to\along-meeting"
+irm https://antigravity.google/cli/install.ps1 | iex
 ```
 
-จากนั้นรีสตาร์ทหรือรีโหลด Antigravity จะเห็น **Along Meeting** ปรากฏในแถบด้านซ้าย (Global View) และเมนู Side Pane (`+`) ทันที
+เมื่อติดตั้งเสร็จ รีสตาร์ทหรือรีโหลด Antigravity จะเห็น **Along Meeting** ปรากฏในแถบด้านซ้าย (Global View) และเมนู Side Pane (`+`) ทันที
 
-### 2. ติดตั้ง & ล็อกอิน `agy` CLI (ครั้งเดียว — เพื่อรันวิเคราะห์โดยไม่ต้องเปิดแชท)
+**อัปเดตเป็นเวอร์ชันล่าสุด:**
 
-เปิด **Along Meeting** จากแถบซ้าย (หรือเข้าไปที่ปุ่ม **ตั้งค่า** มุมขวาบน) แล้วกดปุ่ม **"ติดตั้ง & ล็อกอิน agy"**
+```bash
+agy plugin install https://github.com/cakem2050/along-meeting
+```
 
-- แอปจะเปิดหน้าต่าง Terminal ให้อัตโนมัติ รันสคริปต์ติดตั้ง `agy` และเปิดเบราว์เซอร์ให้ล็อกอินด้วยบัญชี Antigravity ของคุณ
-- เมื่อล็อกอินเสร็จ กลับมาที่ Along Meeting แอปจะตรวจจับสถานะพร้อมใช้งานให้อัตโนมัติทันที (ไม่ต้องใช้ Gemini API Key)
+**ถอนการติดตั้ง:**
+
+```bash
+agy plugin uninstall along-meeting
+```
+
+<details>
+<summary><strong>วิธีทางเลือก: ติดตั้งแบบ Manual (Git Clone + Symlink / Junction สำหรับนักพัฒนาหรือกรณีไม่ใช้ CLI)</strong></summary>
+
+<br />
+
+**macOS / Linux:**
+
+```bash
+git clone https://github.com/cakem2050/along-meeting.git && mkdir -p ~/.gemini/config/plugins && ln -s "$(pwd)/along-meeting" ~/.gemini/config/plugins/along-meeting
+```
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/cakem2050/along-meeting.git; New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null; New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\along-meeting" -Target "$PWD\along-meeting"
+```
+
+จากนั้นรีสตาร์ทหรือรีโหลด Antigravity เพื่อโหลด Plugin
+
+</details>
+
+### 2. ล็อกอิน `agy` CLI (ครั้งเดียว — เพื่อรันวิเคราะห์โดยไม่ต้องเปิดแชท)
+
+รันคำสั่งด้านล่างใน Terminal เพื่อล็อกอินเข้าบัญชี Antigravity ผ่านเบราว์เซอร์ 1 ครั้ง (ไม่ต้องใช้ Gemini API Key):
+
+```bash
+agy login
+```
+
+หรือเปิด **Along Meeting** จากแถบซ้าย (หรือเข้าไปที่ปุ่ม **ตั้งค่า** มุมขวาบน) แล้วกดปุ่ม **"ติดตั้ง & ล็อกอิน agy"** / **"ล็อกอิน agy"** — เมื่อล็อกอินเสร็จ แอปจะตรวจจับสถานะพร้อมใช้งานให้อัตโนมัติทันที
 
 ### 3. อนุญาตสิทธิ์บน macOS (เฉพาะการอัดเสียงสด)
 
@@ -128,11 +178,18 @@ New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\along-meeting" -
 
 ### 4. เปิดใช้โหมด Local Offline Whisper (ทางเลือก — สำหรับประชุมติด NDA)
 
-รันคำสั่งนี้ครั้งเดียวเพื่อดาวน์โหลดไฟล์โมเดล `ggml-large-v3-turbo-q5_0.bin` (~574 MB) ไปไว้ที่ `~/.gemini/config/plugin-data/along-meeting/models/` (บน **macOS** จะใช้ Prebuilt Universal `whisper-cli` ใน `scripts/meeting/bin/whisper-cli` ทันที ส่วนบน **Windows** สคริปต์จะดาวน์โหลด official `whisper-cli.exe` ลง `plugin-data/bin/` ให้อัตโนมัติ):
+รันคำสั่งด้านล่างครั้งเดียวเพื่อดาวน์โหลดไฟล์โมเดล `ggml-large-v3-turbo-q5_0.bin` (~574 MB) ไปไว้ที่ `~/.gemini/config/plugin-data/along-meeting/models/` (บน **macOS** จะใช้ Prebuilt Universal `whisper-cli` ใน `scripts/meeting/bin/whisper-cli` ทันที ส่วนบน **Windows** สคริปต์จะดาวน์โหลด official `whisper-cli.exe` ลง `plugin-data/bin/` ให้อัตโนมัติ):
+
+**macOS / Linux:**
 
 ```bash
-cd /path/to/along-meeting
-npm run setup
+cd ~/.gemini/config/plugins/along-meeting && npm run setup
+```
+
+**Windows (PowerShell):**
+
+```powershell
+cd "$HOME\.gemini\config\plugins\along-meeting"; npm run setup
 ```
 
 ---
@@ -328,4 +385,28 @@ npm run dev:ui        # รัน UI Dev Server (Vite)
 npm run typecheck     # ตรวจสอบ TypeScript ของฝั่ง UI
 npm run lint          # ตรวจสอบ ESLint ของฝั่ง UI
 npm test              # รันชุดทดสอบทั้งฝั่ง Server (node:test) และ UI (vitest)
+npm run check:version # ตรวจสอบว่าเลขเวอร์ชันใน plugin.json / package.json / UI ตรงกันและมี dist/index.html
+npm run release -- patch --dry-run # ดูตัวอย่างการอัปเดตเวอร์ชันและ CHANGELOG.md ก่อนออกรุ่นจริง
 ```
+
+### การจัดการเวอร์ชันและออกรุ่น (Version Control & Release Workflow)
+
+เนื่องจาก `agy plugin install https://github.com/cakem2050/along-meeting` จะดึงโค้ดจากกิ่ง `main` โดยตรง โปรเจกต์นี้จึงใช้แนวทาง **Feature Branch + Stable `main` + Semantic Versioning (`vX.Y.Z`)**:
+
+1. **พัฒนางานบน Feature Branch:** แตกกิ่งใหม่เสมอ (เช่น `feat/...` หรือ `fix/...`) เพื่อไม่ให้โค้ดที่ยังไม่เสร็จหลุดไปที่กิ่ง `main` (รัน `npm run build:native` / `build:native:win` และ commit binary เฉพาะเมื่อแก้ไขโค้ด native จริงเท่านั้น)
+2. **ตรวจ CI & Merge เข้า `main`:** เมื่อเปิด Pull Request เข้า `main` ตัว GitHub Actions (`.github/workflows/ci.yml`) จะรัน `check:version`, `typecheck`, `lint`, `npm test` และ `test:native:win` ให้อัตโนมัติ
+3. **ออกรุ่นใหม่ด้วยคำสั่งเดียว (`npm run release`):**
+   - ตัวอย่าง (ดูพรีวิวก่อนโดยยังไม่แก้ไฟล์):
+     ```bash
+     npm run release -- patch --dry-run
+     ```
+   - ออกรุ่นจริง (`patch` = แก้บั๊ก, `minor` = เพิ่มฟีเจอร์, `major` = breaking change):
+     ```bash
+     npm run release -- patch
+     ```
+   - สคริปต์จะอัปเดตเลขเวอร์ชันให้ตรงกันทั้ง `plugin.json`, `package.json`, `apps/meeting-studio/package.json`, rebuild UI (`apps/meeting-studio/dist/index.html`), รัน test/lint/typecheck/`agy plugin validate --strict`, อัปเดต [CHANGELOG.md](CHANGELOG.md) (รองรับทั้ง Conventional Commits และ `[Add]:` / `[Fix]:` / `[Edit]:`), สร้าง commit `[Release]: vX.Y.Z` และติด annotated tag `vX.Y.Z`
+4. **Push ขึ้น GitHub เพื่อสร้าง GitHub Release อัตโนมัติ:**
+   ```bash
+   git push origin main --follow-tags
+   ```
+   เมื่อ push tag `v*` ตัว `.github/workflows/release.yml` จะตรวจความถูกต้อง, ดึง Release Notes จาก `CHANGELOG.md`, แพ็กไฟล์ `along-meeting-vX.Y.Z.zip` พร้อม `SHA256SUMS.txt` และเผยแพร่เป็น GitHub Release ให้อัตโนมัติ

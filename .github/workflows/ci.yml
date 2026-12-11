@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Verify Plugin, UI, Server & Windows Recorder
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/meeting-studio/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: scripts/meeting/native-win/go.mod
+
+      - name: Install UI dependencies
+        run: npm --prefix apps/meeting-studio ci --no-audit --no-fund
+
+      - name: Check manifest version alignment & UI bundle
+        run: npm run check:version
+
+      - name: Typecheck UI
+        run: npm run typecheck
+
+      - name: Lint UI
+        run: npm run lint
+
+      - name: Run server & UI tests
+        run: npm test
+
+      - name: Run Windows native recorder Go tests
+        run: npm run test:native:win
+
+      - name: Verify required bundled plugin assets
+        run: |
+          test -s plugin.json
+          test -s mcp_config.json
+          test -s apps/meeting-studio/dist/index.html
+          test -s scripts/meeting/vendor/pdf-engine.mjs
+          test -s scripts/meeting/bin/meeting-audio-capture
+          test -s scripts/meeting/bin/meeting-audio-capture-win-x64.exe
+          test -s scripts/meeting/bin/whisper-cli

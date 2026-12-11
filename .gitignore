@@ -2,6 +2,7 @@ node_modules/
 apps/meeting-studio/node_modules/
 scripts/meeting/bin/*
 !scripts/meeting/bin/meeting-audio-capture
+!scripts/meeting/bin/meeting-audio-capture-win-x64.exe
 !scripts/meeting/bin/whisper-cli
 docs/meetings/**/audio/
 *.m4a

@@ -25,6 +25,22 @@ const DEFAULT_MEETING_STUDIO_HTML_PATH = path.resolve(
   'dist',
   'index.html'
 );
+const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, '..', 'plugin.json');
+
+function readPluginVersion() {
+  try {
+    const raw = fs.readFileSync(PLUGIN_MANIFEST_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back when manifest cannot be read
+  }
+  return '0.0.0';
+}
+
+const PLUGIN_VERSION = readPluginVersion();
 
 function resolveCliDataDir() {
   for (const arg of process.argv.slice(2)) {
@@ -95,7 +111,7 @@ export function startMeetingMcpServer() {
             },
             serverInfo: {
               name: 'along-meeting',
-              version: '1.0.0',
+              version: PLUGIN_VERSION,
             },
           },
         });

@@ -17,8 +17,10 @@
     "lint": "npm --prefix apps/meeting-studio run lint",
     "test:native:win": "cd scripts/meeting/native-win && go test ./...",
     "test:ui": "npm --prefix apps/meeting-studio run test",
-    "test:server": "node --test scripts/meeting/*.test.mjs",
-    "test": "npm run test:server && npm run test:ui"
+    "test:server": "node --test scripts/meeting/*.test.mjs scripts/release.test.mjs",
+    "test": "npm run test:server && npm run test:ui",
+    "check:version": "node scripts/check-version.mjs",
+    "release": "node scripts/release.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

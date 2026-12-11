@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to **Along Meeting** are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-11
+
+### Added
+
+- Standalone Antigravity MCP App plugin (`along-meeting`) with Global View & Side Pane support.
+- Dual-Channel live audio capture (`System Audio + Microphone`) with zero virtual audio drivers:
+  - **macOS 13.0+ (Universal `arm64` + `x86_64`):** `ScreenCaptureKit` + `AVAudioEngine` with macOS Menu Bar controls.
+  - **Windows 10/11 (`x64` / `arm64`):** Pure Go WASAPI Loopback + Mic recorder (`meeting-audio-capture-win-x64.exe`) with System Tray controls and Media Foundation `.m4a` encoding.
+- Multi-engine speech-to-text & summarization: **Antigravity Native** (Zero-Chat 1-click via `agy` CLI with live step log & cancel), **Local Offline Whisper (`whisper.cpp`)**, and **Gemini API**.
+- Live timestamped bookmarks, multi-round audio recording/import, speaker mapping, and 4 MOM templates (`General MOM`, `Client Discovery`, `Standup / Sprint`, `Tech Review`).
+- Built-in offline Executive A4 PDF export (`pdfmake` + bundled `IBM Plex Sans Thai` / `IBM Plex Mono` fonts, zero browser dependency).
+- One-command CLI installation (`agy plugin install https://github.com/cakem2050/along-meeting`) and automated release/versioning workflow (`npm run release`, `npm run check:version`, GitHub Actions CI & Release).
