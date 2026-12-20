@@ -77,7 +77,15 @@ export interface MeetingBridge {
     language: string;
     chunkSeconds?: number;
     startMicMuted?: boolean;
+    liveMode?: boolean;
+    liveSpeedPreset?: 'fast' | 'balanced' | 'saver' | 'custom';
+    engine?: string;
     groupId?: string | null;
+  }): Promise<MeetingSnapshot>;
+  setLiveProcessing?(params: {
+    projectPath?: string;
+    meetingId: string;
+    action: 'pause' | 'resume' | 'retry';
   }): Promise<MeetingSnapshot>;
   setMicMuted(muted: boolean): Promise<MeetingSnapshot>;
   pauseRecording(): Promise<MeetingSnapshot>;
@@ -158,7 +166,7 @@ export interface MeetingBridge {
     selectedMeetingId?: string;
   }): Promise<MeetingSnapshot>;
   updateConfig(patch: Record<string, unknown>): Promise<MeetingSnapshot>;
-  permissions(action: 'check' | 'request' | 'open_mic' | 'open_screen'): Promise<MeetingSnapshot>;
+  permissions(action: 'check' | 'request' | 'reset' | 'open_mic' | 'open_screen'): Promise<MeetingSnapshot>;
   pickFolder(params?: { defaultPath?: string; prompt?: string }): Promise<PickFolderResult>;
   browseDirs(params?: { dirPath?: string; currentProjectPath?: string; showHidden?: boolean }): Promise<BrowseDirsResult>;
   manageProjects(params: {
@@ -170,11 +178,13 @@ export interface MeetingBridge {
   exportPdf?(params: {
     projectPath?: string;
     meetingId: string;
+    kind?: 'report' | 'transcript';
     includeTranscript?: boolean;
   }): Promise<ExportPdfResult>;
   openPdf?(params: {
     projectPath?: string;
     meetingId: string;
+    kind?: 'report' | 'transcript';
     mode?: 'open' | 'reveal';
   }): Promise<RevealFolderResult>;
   pickLogo?(params?: { defaultPath?: string }): Promise<PickLogoResult>;
@@ -202,6 +212,11 @@ export interface MeetingBridge {
     meetingId: string;
     conversationId?: string;
   }): Promise<CancelBgJobResult>;
+  downloadWhisperModel?(params: {
+    action: 'start' | 'cancel' | 'status';
+    projectPath?: string;
+    meetingId?: string;
+  }): Promise<MeetingSnapshot>;
   canSendMessage(): boolean;
   sendChatPrompt(text: string, options?: SendChatPromptOptions): Promise<SendChatPromptResult>;
 }
@@ -217,6 +232,8 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       callTypedTool(requireApp(), 'app_meeting_snapshot', params, MeetingSnapshotSchema),
     startRecording: (params) =>
       callTypedTool(requireApp(), 'app_meeting_start_recording', params, MeetingSnapshotSchema),
+    setLiveProcessing: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_set_live_processing', params, MeetingSnapshotSchema),
     setMicMuted: (muted) =>
       callTypedTool(requireApp(), 'app_meeting_set_mic_muted', { muted }, MeetingSnapshotSchema),
     pauseRecording: () =>
@@ -280,6 +297,8 @@ export function createMeetingBridge(app: HostAppLike | null, hostReady = true): 
       callTypedTool(requireApp(), 'app_meeting_dismiss_bg_job', params, MeetingSnapshotSchema),
     cancelBackgroundJob: (params) =>
       callTypedTool(requireApp(), 'app_meeting_cancel_bg_job', params, CancelBgJobResultSchema),
+    downloadWhisperModel: (params) =>
+      callTypedTool(requireApp(), 'app_meeting_download_whisper_model', params, MeetingSnapshotSchema),
     canSendMessage: () => {
       if (!hostReady || !app || typeof app.sendMessage !== 'function') return false;
       if (typeof app.getHostCapabilities === 'function') {

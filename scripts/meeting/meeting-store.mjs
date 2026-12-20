@@ -5,6 +5,7 @@ import { VALID_SOURCES, VALID_TEMPLATES } from './meeting-config.mjs';
 
 const GITIGNORE_MARKER = '# Along Meeting audio artifacts (auto-managed by along-meeting)';
 const GITIGNORE_PDF_RULE = 'docs/meetings/**/report.pdf';
+const GITIGNORE_TRANSCRIPT_PDF_RULE = 'docs/meetings/**/transcript.pdf';
 const GITIGNORE_RULES = [
   GITIGNORE_MARKER,
   'docs/meetings/**/audio/',
@@ -15,6 +16,7 @@ const GITIGNORE_RULES = [
   'docs/meetings/**/*.webm',
   'docs/meetings/**/*.flac',
   GITIGNORE_PDF_RULE,
+  GITIGNORE_TRANSCRIPT_PDF_RULE,
 ];
 
 export const ALLOWED_AUDIO_EXTS = new Set(['.m4a', '.mp3', '.wav', '.ogg', '.webm', '.flac', '.aac', '.caf']);
@@ -204,11 +206,14 @@ export function ensureMeetingsGitignore(projectPath) {
   if (fs.existsSync(gitignorePath)) {
     existing = fs.readFileSync(gitignorePath, 'utf-8');
     if (existing.includes(GITIGNORE_MARKER)) {
-      if (existing.includes(GITIGNORE_PDF_RULE)) {
+      const missing = [GITIGNORE_PDF_RULE, GITIGNORE_TRANSCRIPT_PDF_RULE].filter(
+        (rule) => !existing.includes(rule)
+      );
+      if (missing.length === 0) {
         return { updated: false, path: gitignorePath };
       }
       const suffix = existing.endsWith('\n') ? '' : '\n';
-      fs.writeFileSync(gitignorePath, `${existing}${suffix}${GITIGNORE_PDF_RULE}\n`, 'utf-8');
+      fs.writeFileSync(gitignorePath, `${existing}${suffix}${missing.join('\n')}\n`, 'utf-8');
       return { updated: true, path: gitignorePath };
     }
   }
@@ -512,10 +517,12 @@ export function getMeeting(projectPath, meetingId, { includeContent = true } = {
   const transcriptJsonPath = path.join(meetingDir, 'transcript.json');
   const summaryPath = path.join(meetingDir, 'summary.md');
   const pdfReportPath = path.join(meetingDir, 'report.pdf');
+  const transcriptPdfPath = path.join(meetingDir, 'transcript.pdf');
 
   const hasTranscript = fs.existsSync(transcriptPath);
   const hasSummary = fs.existsSync(summaryPath);
   const hasPdfReport = fs.existsSync(pdfReportPath);
+  const hasTranscriptPdf = fs.existsSync(transcriptPdfPath);
   const audioInfo = collectAudioFilesInfo(meetingDir, meta.chunks);
   const sessions = normalizeSessions(meta, audioInfo.chunks);
 
@@ -546,20 +553,59 @@ export function getMeeting(projectPath, meetingId, { includeContent = true } = {
   const summaryUpdatedAt = meta.summaryUpdatedAt || null;
   const transcriptUpdatedAt = meta.transcriptUpdatedAt || null;
   const audioUpdatedAt = meta.audioUpdatedAt || null;
+  const speakersUpdatedAt = meta.speakersUpdatedAt || null;
   const pdfReportUpdatedAt = hasPdfReport ? meta.pdfReportUpdatedAt || null : null;
   const pdfReportIncludesTranscript = Boolean(hasPdfReport && meta.pdfReportIncludesTranscript);
-  const pdfReportStale = Boolean(
+  const pdfSummaryNewer = Boolean(
     hasPdfReport &&
       summaryUpdatedAt &&
       pdfReportUpdatedAt &&
       summaryUpdatedAt > pdfReportUpdatedAt
   );
+  const pdfSpeakersNewer = Boolean(
+    hasPdfReport &&
+      speakersUpdatedAt &&
+      pdfReportUpdatedAt &&
+      speakersUpdatedAt > pdfReportUpdatedAt
+  );
+  const pdfReportStale = pdfSummaryNewer || pdfSpeakersNewer;
+  const pdfReportStaleReason = pdfSummaryNewer ? 'summary' : pdfSpeakersNewer ? 'speakers' : null;
   const pdfReportError = typeof meta.pdfReportError === 'string' && meta.pdfReportError ? meta.pdfReportError : null;
+
+  const transcriptPdfUpdatedAt = hasTranscriptPdf ? meta.transcriptPdfUpdatedAt || null : null;
+  const txPdfTranscriptNewer = Boolean(
+    hasTranscriptPdf &&
+      transcriptUpdatedAt &&
+      transcriptPdfUpdatedAt &&
+      transcriptUpdatedAt > transcriptPdfUpdatedAt
+  );
+  const txPdfSpeakersNewer = Boolean(
+    hasTranscriptPdf &&
+      speakersUpdatedAt &&
+      transcriptPdfUpdatedAt &&
+      speakersUpdatedAt > transcriptPdfUpdatedAt
+  );
+  const transcriptPdfStale = txPdfTranscriptNewer || txPdfSpeakersNewer;
+  const transcriptPdfStaleReason = txPdfTranscriptNewer
+    ? 'transcript'
+    : txPdfSpeakersNewer
+      ? 'speakers'
+      : null;
+  const transcriptPdfError =
+    typeof meta.transcriptPdfError === 'string' && meta.transcriptPdfError
+      ? meta.transcriptPdfError
+      : null;
+
   const summaryStale = Boolean(
     hasSummary &&
       (hasPendingAudio ||
         (transcriptUpdatedAt && summaryUpdatedAt && transcriptUpdatedAt > summaryUpdatedAt))
   );
+  const summaryStage = hasSummary
+    ? meta.summaryStage === 'live_draft'
+      ? 'live_draft'
+      : 'final'
+    : null;
 
   const detail = {
     ...meta,
@@ -574,22 +620,31 @@ export function getMeeting(projectPath, meetingId, { includeContent = true } = {
     bookmarks: Array.isArray(bookmarks) ? bookmarks : [],
     hasTranscript,
     hasSummary,
+    summaryStage,
     hasPdfReport,
+    hasTranscriptPdf,
     transcribedChunkIndices,
     untranscribedChunkIndices,
     untranscribedChunkCount,
     hasPendingAudio,
     summaryStale,
     pdfReportStale,
+    pdfReportStaleReason,
+    transcriptPdfStale,
+    transcriptPdfStaleReason,
     audioUpdatedAt,
     transcriptUpdatedAt,
     summaryUpdatedAt,
+    speakersUpdatedAt,
     pdfReportUpdatedAt,
     pdfReportIncludesTranscript,
     pdfReportError,
+    transcriptPdfUpdatedAt,
+    transcriptPdfError,
     transcriptPath: hasTranscript ? transcriptPath : null,
     summaryPath: hasSummary ? summaryPath : null,
     pdfReportPath: hasPdfReport ? pdfReportPath : null,
+    transcriptPdfPath: hasTranscriptPdf ? transcriptPdfPath : null,
   };
 
   if (includeContent) {
@@ -624,12 +679,13 @@ export function updateMeetingMeta(projectPath, meetingId, patch) {
   const current = readJsonSafe(metaPath, null);
   if (!current) throw new Error(`Meeting not found: ${meetingId}`);
 
+  const nowIso = new Date().toISOString();
   const next = {
     ...current,
     ...patch,
     id: current.id,
     createdAt: current.createdAt,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nowIso,
   };
 
   if (typeof patch.title === 'string') {
@@ -637,11 +693,23 @@ export function updateMeetingMeta(projectPath, meetingId, patch) {
     next.title = cleanTitle || current.title;
   }
 
+  let speakersChanged = false;
   if (patch.speakers && typeof patch.speakers === 'object') {
-    next.speakers = {
-      ...(current.speakers || {}),
-      ...patch.speakers,
-    };
+    const prevSpeakers = current.speakers || {};
+    const mergedSpeakers = { ...prevSpeakers };
+    for (const [k, v] of Object.entries(patch.speakers)) {
+      if (typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      const normalized = trimmed || k;
+      if (prevSpeakers[k] !== normalized) {
+        speakersChanged = true;
+      }
+      mergedSpeakers[k] = normalized;
+    }
+    next.speakers = mergedSpeakers;
+    if (speakersChanged) {
+      next.speakersUpdatedAt = nowIso;
+    }
   }
 
   if (Object.prototype.hasOwnProperty.call(patch, 'groupId')) {
@@ -791,7 +859,16 @@ export function renderTranscriptMarkdown({ meeting, segments, bookmarks = [] }) 
 export function saveTranscript(
   projectPath,
   meetingId,
-  { engine, segments = [], rawMarkdown = '', language, append = false, sessionIndex, chunkIndices } = {}
+  {
+    engine,
+    segments = [],
+    rawMarkdown = '',
+    language,
+    append = false,
+    preserveExisting = false,
+    sessionIndex,
+    chunkIndices,
+  } = {}
 ) {
   const meetingDir = resolveMeetingDir(projectPath, meetingId);
   const metaPath = path.join(meetingDir, 'meeting.json');
@@ -812,14 +889,14 @@ export function saveTranscript(
     normalizeTranscriptSegment(seg, fallbackSessionIndex)
   );
 
-  const normalizedChunkIndices =
-    Array.isArray(chunkIndices) && chunkIndices.length > 0
-      ? [...new Set(chunkIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1))]
-      : append && sessionIndex
-        ? existingChunks
-            .filter((c) => (c.sessionIndex || 1) === fallbackSessionIndex)
-            .map((c) => c.chunkIndex)
-        : existingChunks.map((c) => c.chunkIndex);
+  const hasExplicitChunkIndices = Array.isArray(chunkIndices);
+  const normalizedChunkIndices = hasExplicitChunkIndices
+    ? [...new Set(chunkIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1))]
+    : append && sessionIndex
+      ? existingChunks
+          .filter((c) => (c.sessionIndex || 1) === fallbackSessionIndex)
+          .map((c) => c.chunkIndex)
+      : existingChunks.map((c) => c.chunkIndex);
 
   let finalSegments;
   let finalTranscribedChunkIndices;
@@ -827,18 +904,6 @@ export function saveTranscript(
   if (append && existingJson && Array.isArray(existingJson.segments)) {
     const incomingChunkSet = new Set(normalizedChunkIndices);
     const incomingSessionSet = new Set(incomingSegments.map((s) => s.sessionIndex));
-    const keptSegments = existingJson.segments
-      .map((s) => normalizeTranscriptSegment(s, 1))
-      .filter((s) => {
-        if (s.chunkIndex !== undefined && incomingChunkSet.has(Number(s.chunkIndex))) return false;
-        if (s.chunkIndex === undefined && sessionIndex && incomingSessionSet.has(s.sessionIndex)) return false;
-        return true;
-      });
-
-    finalSegments = [...keptSegments, ...incomingSegments].sort(
-      (a, b) => (a.sessionIndex - b.sessionIndex) || ((a.startSec || 0) - (b.startSec || 0))
-    );
-
     const prevChunkIndices = Array.isArray(current.transcribedChunkIndices)
       ? current.transcribedChunkIndices
       : Array.isArray(existingJson.transcribedChunkIndices)
@@ -846,6 +911,29 @@ export function saveTranscript(
         : existingChunks
             .filter((c) => !incomingChunkSet.has(c.chunkIndex))
             .map((c) => c.chunkIndex);
+    const prevChunkSet = new Set(prevChunkIndices);
+    const hasChunkOverlap =
+      !hasExplicitChunkIndices || normalizedChunkIndices.some((idx) => prevChunkSet.has(idx));
+
+    const keptSegments = existingJson.segments
+      .map((s) => normalizeTranscriptSegment(s, 1))
+      .filter((s) => {
+        if (preserveExisting) return true;
+        if (s.chunkIndex !== undefined && incomingChunkSet.has(Number(s.chunkIndex))) return false;
+        if (
+          s.chunkIndex === undefined &&
+          sessionIndex &&
+          incomingSessionSet.has(s.sessionIndex) &&
+          hasChunkOverlap
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+    finalSegments = [...keptSegments, ...incomingSegments].sort(
+      (a, b) => (a.sessionIndex - b.sessionIndex) || ((a.startSec || 0) - (b.startSec || 0))
+    );
 
     finalTranscribedChunkIndices = [...new Set([...prevChunkIndices, ...normalizedChunkIndices])].sort(
       (a, b) => a - b
@@ -854,12 +942,23 @@ export function saveTranscript(
     finalSegments = [...incomingSegments].sort(
       (a, b) => (a.sessionIndex - b.sessionIndex) || ((a.startSec || 0) - (b.startSec || 0))
     );
-    finalTranscribedChunkIndices = [...new Set(normalizedChunkIndices)].sort((a, b) => a - b);
+    const baseChunkIndices =
+      append && Array.isArray(current.transcribedChunkIndices)
+        ? current.transcribedChunkIndices
+        : [];
+    finalTranscribedChunkIndices = [...new Set([...baseChunkIndices, ...normalizedChunkIndices])].sort(
+      (a, b) => a - b
+    );
   }
 
+  const isActiveRecording = current.status === 'recording' || current.status === 'paused';
   const updatedMeta = {
     ...current,
-    status: current.status === 'summarized' ? 'summarized' : 'transcribed',
+    status: isActiveRecording
+      ? current.status
+      : current.status === 'summarized'
+        ? 'summarized'
+        : 'transcribed',
     analysisEngine: engine || current.analysisEngine || 'antigravity_native',
     language: language || current.language,
     transcribedChunkIndices: finalTranscribedChunkIndices,
@@ -902,7 +1001,7 @@ export function saveTranscript(
 export function saveSummary(
   projectPath,
   meetingId,
-  { template, markdown, actionItems = [], decisions = [] }
+  { template, markdown, actionItems = [], decisions = [], stage = 'final' }
 ) {
   const cleanMd = String(markdown || '').trim();
   if (!cleanMd) throw new Error('Summary markdown cannot be empty.');
@@ -914,10 +1013,13 @@ export function saveSummary(
   fs.writeFileSync(path.join(meetingDir, 'summary.md'), `${cleanMd}\n`, 'utf-8');
 
   const nowIso = new Date().toISOString();
+  const normalizedStage = stage === 'live_draft' ? 'live_draft' : 'final';
+  const isActiveRecording = current.status === 'recording' || current.status === 'paused';
   const next = {
     ...current,
     template: VALID_TEMPLATES.has(template) ? template : current.template,
-    status: 'summarized',
+    status: isActiveRecording ? current.status : 'summarized',
+    summaryStage: normalizedStage,
     actionItems: Array.isArray(actionItems) ? actionItems : current.actionItems || [],
     decisions: Array.isArray(decisions) ? decisions : current.decisions || [],
     summaryUpdatedAt: nowIso,
@@ -952,6 +1054,26 @@ export function recordPdfReportState(
   return getMeeting(projectPath, meetingId, { includeContent: true });
 }
 
+export function recordTranscriptPdfState(
+  projectPath,
+  meetingId,
+  { updatedAt, error = null } = {}
+) {
+  const meetingDir = resolveMeetingDir(projectPath, meetingId);
+  const metaPath = path.join(meetingDir, 'meeting.json');
+  const current = readJsonSafe(metaPath, null);
+  if (!current) throw new Error(`Meeting not found: ${meetingId}`);
+
+  const next = {
+    ...current,
+    ...(updatedAt !== undefined ? { transcriptPdfUpdatedAt: updatedAt } : {}),
+    transcriptPdfError: error ? String(error) : null,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(metaPath, next);
+  return getMeeting(projectPath, meetingId, { includeContent: true });
+}
+
 export function deleteMeetingAudio(projectPath, meetingId) {
   const meetingDir = resolveMeetingDir(projectPath, meetingId);
   const audioDir = path.join(meetingDir, 'audio');
@@ -960,9 +1082,12 @@ export function deleteMeetingAudio(projectPath, meetingId) {
     for (const entry of fs.readdirSync(audioDir)) {
       const full = path.join(audioDir, entry);
       try {
-        if (fs.statSync(full).isFile()) {
+        const stat = fs.statSync(full);
+        if (stat.isFile()) {
           fs.unlinkSync(full);
           removedFiles += 1;
+        } else if (stat.isDirectory() && entry === '.native-prep') {
+          fs.rmSync(full, { recursive: true, force: true });
         }
       } catch {
         // ignore

@@ -12,6 +12,7 @@ import {
 import { MarkdownView } from './MarkdownView';
 import type {
   BackgroundJobLog,
+  LivePipelineStatus,
   MeetingItem,
   MeetingSnapshot,
   TranscriptionJob,
@@ -38,6 +39,7 @@ export interface SummaryViewProps {
   templates: MeetingSnapshot['templates'];
   transcriptionJob: TranscriptionJob | null | undefined;
   bgAgentJob: BgAgentJobState | null;
+  livePipeline?: LivePipelineStatus | null;
   canAutoDispatchBackground?: boolean;
   agyCliReady?: boolean;
   agySetupPending?: boolean;
@@ -122,6 +124,7 @@ export function SummaryView({
   templates,
   transcriptionJob,
   bgAgentJob,
+  livePipeline = null,
   canAutoDispatchBackground = true,
   agyCliReady = false,
   agySetupPending = false,
@@ -509,90 +512,165 @@ export function SummaryView({
       )}
 
       {/* PDF Report Export & Quick Open Bar */}
-      {meeting.hasSummary && onExportPdf && (
-        <div className="ms-pdf-bar" aria-label="รายงาน PDF การประชุม">
-          <div className="ms-pdf-bar-info">
-            <FilePdfIcon size={14} />
-            <span className="ms-pdf-bar-title">
-              {meeting.hasPdfReport ? 'รายงาน PDF (report.pdf)' : 'รายงาน PDF'}
-            </span>
-            {meeting.hasPdfReport && meeting.pdfReportStale && (
-              <span className="ms-pdf-badge warn">สรุปอัปเดตใหม่</span>
-            )}
-            {meeting.hasPdfReport && !meeting.pdfReportStale && meeting.pdfReportUpdatedAt && (
-              <span className="ms-summary-meta-item">
-                {formatDateTime(meeting.pdfReportUpdatedAt)}
-                {meeting.pdfReportIncludesTranscript ? ' · แนบ Transcript' : ''}
-              </span>
-            )}
-            {!meeting.hasPdfReport && !meeting.pdfReportError && (
-              <span className="ms-summary-meta-item">พร้อมสร้างเอกสาร A4</span>
+      {meeting.hasSummary && onExportPdf && (() => {
+        const currentPdfModeIncludesTx = Boolean(meeting.pdfReportIncludesTranscript);
+        const modeMismatch = Boolean(
+          meeting.hasPdfReport && includeTranscriptInPdf !== currentPdfModeIncludesTx
+        );
+        const needsPdfUpdate = !meeting.hasPdfReport || Boolean(meeting.pdfReportStale) || modeMismatch;
+        const staleBadge =
+          meeting.hasPdfReport && meeting.pdfReportStale
+            ? meeting.pdfReportStaleReason === 'speakers'
+              ? 'ชื่อผู้พูดอัปเดตใหม่'
+              : 'สรุปอัปเดตใหม่'
+            : modeMismatch
+              ? 'สลับโหมดแล้ว — กดอัปเดต'
+              : null;
+
+        return (
+          <div className="ms-pdf-bar" aria-label="รายงาน PDF การประชุม">
+            <div className="ms-pdf-bar-row">
+              <div className="ms-pdf-bar-info">
+                <FilePdfIcon size={14} />
+                <span className="ms-pdf-bar-title">
+                  {meeting.hasPdfReport ? 'รายงาน PDF (report.pdf)' : 'รายงาน PDF'}
+                </span>
+                {staleBadge && <span className="ms-pdf-badge warn">{staleBadge}</span>}
+                {meeting.hasPdfReport && !staleBadge && meeting.pdfReportUpdatedAt && (
+                  <span className="ms-summary-meta-item">
+                    {formatDateTime(meeting.pdfReportUpdatedAt)}
+                    {' · '}
+                    {currentPdfModeIncludesTx ? 'สรุป + บทสนทนา' : 'เฉพาะสรุป'}
+                  </span>
+                )}
+                {!meeting.hasPdfReport && !meeting.pdfReportError && (
+                  <span className="ms-summary-meta-item">พร้อมสร้างเอกสาร A4</span>
+                )}
+              </div>
+
+              <div className="ms-pdf-bar-actions">
+                <div
+                  className="ms-segmented ms-pdf-mode-seg"
+                  role="radiogroup"
+                  aria-label="ขอบเขตเนื้อหารายงาน PDF"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!includeTranscriptInPdf}
+                    className={`ms-seg-btn ${!includeTranscriptInPdf ? 'active' : ''}`}
+                    disabled={busyAction === 'export_pdf'}
+                    onClick={() => setIncludeTranscriptInPdf(false)}
+                  >
+                    เฉพาะสรุป
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={includeTranscriptInPdf}
+                    className={`ms-seg-btn ${includeTranscriptInPdf ? 'active' : ''}`}
+                    disabled={!meeting.hasTranscript || busyAction === 'export_pdf'}
+                    title={!meeting.hasTranscript ? 'ต้องมีบทสนทนาก่อนจึงจะแนบได้' : undefined}
+                    onClick={() => setIncludeTranscriptInPdf(true)}
+                  >
+                    สรุป + บทสนทนา
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className={`ms-btn sm ${needsPdfUpdate ? 'primary' : ''}`}
+                  disabled={Boolean(busyAction)}
+                  onClick={() => onExportPdf(meeting, includeTranscriptInPdf)}
+                >
+                  <FilePdfIcon size={12} />
+                  {busyAction === 'export_pdf'
+                    ? 'กำลังสร้าง PDF...'
+                    : meeting.hasPdfReport
+                      ? 'อัปเดต PDF'
+                      : 'ส่งออก PDF'}
+                </button>
+
+                {meeting.hasPdfReport && onOpenPdf && (
+                  <>
+                    <button
+                      type="button"
+                      className="ms-btn sm"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onOpenPdf(meeting, 'open')}
+                    >
+                      <ArrowUpRightIcon size={12} />
+                      เปิด PDF
+                    </button>
+                    <button
+                      type="button"
+                      className="ms-btn sm"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onOpenPdf(meeting, 'reveal')}
+                    >
+                      <FolderOpenIcon size={12} />
+                      {platform === 'win32'
+                        ? 'แสดงใน Explorer'
+                        : platform === 'darwin'
+                          ? 'แสดงใน Finder'
+                          : 'แสดงในโฟลเดอร์'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {meeting.pdfReportError && (
+              <div className="ms-pdf-bar-error" role="alert">
+                <AlertIcon size={12} />
+                <span>{meeting.pdfReportError}</span>
+              </div>
             )}
           </div>
+        );
+      })()}
 
-          <div className="ms-pdf-bar-actions">
-            {meeting.hasTranscript && (
-              <label className="ms-inline-check ms-pdf-check">
-                <input
-                  type="checkbox"
-                  checked={includeTranscriptInPdf}
-                  disabled={busyAction === 'export_pdf'}
-                  onChange={(e) => setIncludeTranscriptInPdf(e.target.checked)}
-                />
-                <span>แนบ Transcript</span>
-              </label>
-            )}
+      {/* LIVE FINALIZING / LIVE DRAFT BANNER */}
+      {livePipeline &&
+        livePipeline.meetingId === meeting.id &&
+        livePipeline.status === 'finalizing' &&
+        !isBgRunningForThisMeeting && (
+          <div className="ms-live-draft-banner finalizing" role="status" aria-live="polite">
+            <span className="ms-status-dot live" aria-hidden="true" />
+            <span>
+              {livePipeline.progressMessage ||
+                'กำลังเก็บตกช่วงเสียงสุดท้ายและเรียบเรียงสรุปฉบับสมบูรณ์...'}
+            </span>
+          </div>
+        )}
 
+      {meeting.hasSummary &&
+        meeting.summaryStage === 'live_draft' &&
+        !isBgRunningForThisMeeting &&
+        livePipeline?.status !== 'finalizing' && (
+          <div className="ms-live-draft-banner" role="status">
+            <div className="ms-live-draft-copy">
+              <span className="ms-live-badge">LIVE DRAFT</span>
+              <span>
+                สรุปนี้เป็นฉบับร่างที่อัปเดตสดระหว่างอัด — สามารถเรียบเรียงเป็น MOM ฉบับสมบูรณ์และสร้าง PDF ได้ทันที
+              </span>
+            </div>
             <button
               type="button"
-              className={`ms-btn sm ${!meeting.hasPdfReport || meeting.pdfReportStale ? 'primary' : ''}`}
+              className="ms-btn sm primary"
               disabled={Boolean(busyAction)}
-              onClick={() => onExportPdf(meeting, includeTranscriptInPdf)}
+              onClick={() =>
+                onBuildPrompt(
+                  meeting,
+                  meeting.hasTranscript ? 'summarize' : 'native_analyze',
+                  'เรียบเรียงสรุปฉบับสมบูรณ์ (Final Polish)'
+                )
+              }
             >
-              <FilePdfIcon size={12} />
-              {busyAction === 'export_pdf'
-                ? 'กำลังสร้าง PDF...'
-                : meeting.hasPdfReport
-                  ? 'อัปเดต PDF'
-                  : 'ส่งออก PDF'}
+              เรียบเรียงฉบับสมบูรณ์ &amp; สร้าง PDF
             </button>
-
-            {meeting.hasPdfReport && onOpenPdf && (
-              <>
-                <button
-                  type="button"
-                  className="ms-btn sm"
-                  disabled={Boolean(busyAction)}
-                  onClick={() => onOpenPdf(meeting, 'open')}
-                >
-                  <ArrowUpRightIcon size={12} />
-                  เปิด PDF
-                </button>
-                <button
-                  type="button"
-                  className="ms-btn sm"
-                  disabled={Boolean(busyAction)}
-                  onClick={() => onOpenPdf(meeting, 'reveal')}
-                >
-                  <FolderOpenIcon size={12} />
-                  {platform === 'win32'
-                    ? 'แสดงใน Explorer'
-                    : platform === 'darwin'
-                      ? 'แสดงใน Finder'
-                      : 'แสดงในโฟลเดอร์'}
-                </button>
-              </>
-            )}
           </div>
-
-          {meeting.pdfReportError && (
-            <div className="ms-pdf-bar-error" role="alert">
-              <AlertIcon size={12} />
-              <span>{meeting.pdfReportError}</span>
-            </div>
-          )}
-        </div>
-      )}
+        )}
 
       {/* COMPACT BAR: Only when summary already exists AND (pending new audio OR user opened re-analyze) */}
       {meeting.hasSummary && (meeting.hasPendingAudio || showReanalyze) && (

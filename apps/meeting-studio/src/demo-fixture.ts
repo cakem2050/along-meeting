@@ -65,7 +65,12 @@ export function buildDemoSnapshot(
                 mixExists: true,
               },
             ],
-            speakers: { Me: 'Bank (Tech Lead)', Participant: 'คุณสมชาย (Product Owner)' },
+            speakers: {
+              Me: 'Bank (Tech Lead)',
+              Participant: 'คุณสมชาย (Product Owner)',
+              'Speaker 2': 'คุณนก (Backend Engineer)',
+              Speaker: 'Speaker',
+            },
             analysisEngine: 'local_whisper',
             actionItems: [
               { title: 'ออกแบบ OpenAPI 3.1 สำหรับ Layer Export', owner: 'Bank', dueDate: '2026-12-05', priority: 'High' },
@@ -94,6 +99,7 @@ export function buildDemoSnapshot(
               { sessionIndex: 1, chunkIndex: 1, startSec: 12, endSec: 28, speakerKey: 'Me', text: 'สวัสดีครับ วันนี้สรุป Scope ของ Sprint 14 สำหรับระบบแผนที่ GIS และฟีเจอร์ Export แปลงที่ดินกันครับ' },
               { sessionIndex: 1, chunkIndex: 1, startSec: 30, endSec: 58, speakerKey: 'Participant', text: 'ฝั่งลูกค้าเน้นเรื่องการกรองตามจังหวัดกับอำเภอ แล้วกด Export เป็น GeoJSON เพื่อเอาไปเปิดใน QGIS ต่อได้ทันที' },
               { sessionIndex: 1, chunkIndex: 1, startSec: 88, endSec: 112, speakerKey: 'Me', text: 'รับทราบครับ งั้นเรายืนยันมาตรฐานเป็น GeoJSON RFC 7946 และเพิ่ม Spatial Index บน PostGIS เพื่อให้ Query เร็วขึ้น' },
+              { sessionIndex: 1, chunkIndex: 1, startSec: 148, endSec: 184, speakerKey: 'Speaker 2', text: 'ส่วนฐานข้อมูล parcels เดี๋ยวผมเพิ่ม GiST Index บนคอลัมน์ geom แล้วทำ Benchmark กับข้อมูล 100,000 แปลงให้ภายในวันศุกร์ครับ' },
               { sessionIndex: 1, chunkIndex: 1, startSec: 245, endSec: 270, speakerKey: 'Participant', text: 'ถ้าแปลงที่ดินมีมากกว่า 50,000 รายการ แนะนำให้ทำเป็น Background Worker แล้วแจ้งเตือนเมื่อไฟล์พร้อมดาวน์โหลดครับ' },
             ],
             transcriptMarkdown:
@@ -207,9 +213,16 @@ export function buildDemoSnapshot(
       defaultTemplate: 'general_mom',
       defaultLanguage: 'th',
       chunkSeconds: 300,
+      liveModeEnabled: false,
+      liveSpeedPreset: 'fast',
+      liveChunkSecondsFast: 30,
+      liveChunkSecondsNative: 60,
+      liveSummaryEveryChunks: 2,
+      liveAutoFinalPolish: true,
       whisperBinaryPath: '',
       whisperModelPath: '',
       agyCliPath: '',
+      liveAgyCliModel: '',
       detectedWhisperBinary: '/usr/local/bin/whisper-cli',
       detectedWhisperModel: 'ggml-large-v3-turbo-q5_0.bin',
       detectedAgyCli: '/Users/sukapat/.local/bin/agy',
@@ -233,6 +246,7 @@ export function buildDemoSnapshot(
             title: 'Client Discovery — ระบบแผนที่ GIS',
             source: 'both',
             micMuted: false,
+            liveMode: false,
             elapsedSec: 254,
             micLevel: 0.62,
             micDb: -18.4,
@@ -249,6 +263,7 @@ export function buildDemoSnapshot(
             projectPath: null,
             source: null,
             micMuted: false,
+            liveMode: false,
             elapsedSec: 0,
             micLevel: 0,
             micDb: -90,
@@ -474,6 +489,7 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
     },
     updateMeta: async ({ meetingId, title, template, language, groupId, pinned, speakers }) => {
       const cleanTitle = typeof title === 'string' && title.trim() ? title.trim() : undefined;
+      const nowIso = new Date().toISOString();
       const patchMeeting = (m: MeetingItem): MeetingItem => ({
         ...m,
         ...(cleanTitle ? { title: cleanTitle } : {}),
@@ -481,7 +497,18 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
         ...(language ? { language } : {}),
         ...(groupId !== undefined ? { groupId } : {}),
         ...(typeof pinned === 'boolean' ? { pinned } : {}),
-        ...(speakers ? { speakers: { ...m.speakers, ...speakers } } : {}),
+        ...(speakers
+          ? {
+              speakers: { ...m.speakers, ...speakers },
+              speakersUpdatedAt: nowIso,
+              ...(m.hasPdfReport
+                ? { pdfReportStale: true, pdfReportStaleReason: 'speakers' as const }
+                : {}),
+              ...(m.hasTranscriptPdf
+                ? { transcriptPdfStale: true, transcriptPdfStaleReason: 'speakers' as const }
+                : {}),
+            }
+          : {}),
       });
       state = {
         ...state,
@@ -643,6 +670,55 @@ export function createDemoBridge(initial: MeetingSnapshot): MeetingBridge {
     revealFolder: async ({ projectPath } = {}) => ({
       ok: true,
       openedPath: projectPath || state.projectPath,
+      message: null,
+    }),
+    exportPdf: async ({ meetingId, kind = 'report', includeTranscript = false }) => {
+      const nowIso = new Date().toISOString();
+      const isTx = kind === 'transcript';
+      const patchMeeting = (m: MeetingItem): MeetingItem =>
+        isTx
+          ? {
+              ...m,
+              hasTranscriptPdf: true,
+              transcriptPdfUpdatedAt: nowIso,
+              transcriptPdfStale: false,
+              transcriptPdfStaleReason: null,
+              transcriptPdfError: null,
+              transcriptPdfPath: `${state.projectPath}/docs/meetings/${m.id}/transcript.pdf`,
+            }
+          : {
+              ...m,
+              hasPdfReport: true,
+              pdfReportUpdatedAt: nowIso,
+              pdfReportIncludesTranscript: Boolean(includeTranscript),
+              pdfReportStale: false,
+              pdfReportStaleReason: null,
+              pdfReportError: null,
+              pdfReportPath: `${state.projectPath}/docs/meetings/${m.id}/report.pdf`,
+            };
+      state = {
+        ...state,
+        meetings: state.meetings.map((m) => (m.id === meetingId ? patchMeeting(m) : m)),
+        selectedMeeting:
+          state.selectedMeeting?.id === meetingId
+            ? patchMeeting(state.selectedMeeting)
+            : state.selectedMeeting,
+      };
+      return {
+        pdfPath: `${state.projectPath}/docs/meetings/${meetingId}/${isTx ? 'transcript.pdf' : 'report.pdf'}`,
+        kind,
+        sizeBytes: 48200,
+        updatedAt: nowIso,
+        includeTranscript: isTx ? true : Boolean(includeTranscript),
+        pdfEngine: 'builtin-pdfmake',
+        engineName: 'Built-in PDF Engine (pdfmake)',
+        warnings: [],
+        snapshot: state,
+      };
+    },
+    openPdf: async ({ meetingId, kind = 'report' }) => ({
+      ok: true,
+      openedPath: `${state.projectPath}/docs/meetings/${meetingId}/${kind === 'transcript' ? 'transcript.pdf' : 'report.pdf'}`,
       message: null,
     }),
     canSendMessage: () => true,

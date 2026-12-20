@@ -70,7 +70,13 @@ jobs:
             if (!body) body = `Release ${tag}`;
             const installNote = [
               "",
-              "### ติดตั้ง / อัปเดตผ่าน Antigravity CLI",
+              "### ติดตั้ง Standalone macOS Menu Bar App (Apple Silicon + Intel Universal)",
+              "```bash",
+              "curl -fsSL https://raw.githubusercontent.com/cakem2050/along-meeting/main/scripts/install-macos.sh | bash",
+              "```",
+              "*(หรือดาวน์โหลดไฟล์ `Along-Meeting-" + ver + "-universal.dmg` ด้านล่างแล้วลากลง Applications)*",
+              "",
+              "### ติดตั้ง / อัปเดต Antigravity Plugin (macOS & Windows)",
               "```bash",
               "agy plugin install https://github.com/cakem2050/along-meeting",
               "```",
@@ -105,3 +111,79 @@ jobs:
             "/tmp/SHA256SUMS.txt" \
             --title "Along Meeting ${TAG}" \
             --notes-file /tmp/release-notes.md
+
+  build-macos-dmg:
+    name: Build & Upload Universal macOS DMG
+    needs: release
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.4'
+          cache: 'npm'
+          cache-dependency-path: apps/meeting-studio/package-lock.json
+
+      - name: Install UI dependencies & run Swift tests
+        run: |
+          npm --prefix apps/meeting-studio ci --no-audit --no-fund
+          npm run test:macos
+
+      - name: Configure optional Apple Developer ID signing & notarization
+        id: signing
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -n "${MACOS_CERT_P12}" && -n "${MACOS_CERT_PASSWORD}" && -n "${MACOS_SIGN_IDENTITY}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            echo "${MACOS_CERT_P12}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${RUNNER_TEMP}/cert.p12" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}"
+            echo "sign_identity=${MACOS_SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
+            if [[ -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
+              xcrun notarytool store-credentials "along-notary" \
+                --apple-id "${APPLE_ID}" \
+                --team-id "${APPLE_TEAM_ID}" \
+                --password "${APPLE_APP_PASSWORD}" \
+                --keychain "${KEYCHAIN_PATH}"
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "sign_identity=-" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Universal macOS .app & .dmg (Apple Silicon + Intel)
+        run: |
+          ARGS=(--arch universal --dmg --sign "${{ steps.signing.outputs.sign_identity }}")
+          if [[ "${{ steps.signing.outputs.notarize }}" == "true" ]]; then
+            ARGS+=(--notarize --keychain-profile "along-notary")
+          fi
+          node scripts/build-macos-app.mjs "${ARGS[@]}"
+
+      - name: Generate DMG checksum & attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          DMG_FILE="dist/macos/Along-Meeting-${VERSION}-universal.dmg"
+          SHA_FILE="${DMG_FILE}.sha256"
+          shasum -a 256 "${DMG_FILE}" > "${SHA_FILE}"
+          gh release upload "${TAG}" "${DMG_FILE}" "${SHA_FILE}" --clobber

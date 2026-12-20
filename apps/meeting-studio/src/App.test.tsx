@@ -686,15 +686,16 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       expect(screen.getByRole('button', { name: /ส่งออก PDF/ })).toBeInTheDocument();
     });
 
-    // Toggle "แนบ Transcript" and click Export PDF
-    const txCheckbox = screen.getByLabelText('แนบ Transcript');
-    fireEvent.click(txCheckbox);
+    // Switch PDF mode to "สรุป + บทสนทนา" and click Export PDF
+    const withTxRadio = screen.getByRole('radio', { name: 'สรุป + บทสนทนา' });
+    fireEvent.click(withTxRadio);
     fireEvent.click(screen.getByRole('button', { name: /ส่งออก PDF/ }));
 
     await waitFor(() => {
       expect(exportPdf).toHaveBeenCalledWith({
         projectPath: snap.projectPath,
         meetingId: snap.selectedMeeting!.id,
+        kind: 'report',
         includeTranscript: true,
       });
       expect(screen.getByRole('button', { name: /เปิด PDF/ })).toBeInTheDocument();
@@ -707,20 +708,23 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       expect(openPdf).toHaveBeenCalledWith({
         projectPath: snap.projectPath,
         meetingId: snap.selectedMeeting!.id,
+        kind: 'report',
         mode: 'open',
       });
       expect(openPdf).toHaveBeenCalledWith({
         projectPath: snap.projectPath,
         meetingId: snap.selectedMeeting!.id,
+        kind: 'report',
         mode: 'reveal',
       });
     });
 
-    // Open SettingsModal and update PDF branding
+    // Open SettingsModal, switch to PDF Branding tab, and update PDF branding
     fireEvent.click(screen.getByRole('button', { name: 'ตั้งค่า' }));
-    const orgInput = await screen.findByLabelText(/รายงาน PDF — ชื่อองค์กร/);
+    fireEvent.click(await screen.findByRole('tab', { name: /รายงาน PDF/ }));
+    const orgInput = await screen.findByLabelText(/ชื่อองค์กร \/ ทีม/);
     fireEvent.change(orgInput, { target: { value: 'One Geo Survey' } });
-    fireEvent.change(screen.getByLabelText(/ข้อความท้ายกระดาษ PDF/), {
+    fireEvent.change(screen.getByLabelText(/ข้อความท้ายกระดาษ/), {
       target: { value: 'Confidential' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }));
@@ -842,8 +846,8 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
 
     // Settings modal supports switching antigravityModel to flash
     fireEvent.click(screen.getByRole('button', { name: 'ตั้งค่า' }));
-    const modelSelect = await screen.findByLabelText(/โมเดล Antigravity/);
-    fireEvent.change(modelSelect, { target: { value: 'flash' } });
+    const flashBtn = await screen.findByRole('radio', { name: 'Flash' });
+    fireEvent.click(flashBtn);
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }));
     await waitFor(() => {
       expect(globalReadyBridge.updateConfig).toHaveBeenCalledWith(
@@ -1550,6 +1554,7 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       expect(openPdf).toHaveBeenCalledWith({
         projectPath: winSnap.projectPath,
         meetingId: winSnap.selectedMeeting!.id,
+        kind: 'report',
         mode: 'reveal',
       });
     });
@@ -1562,5 +1567,338 @@ describe('Along Meeting UI (Distilled Editorial)', () => {
       expect(revealFolder).toHaveBeenCalledWith({ projectPath: winSnap.projectPath });
       expect(screen.getByText('เปิดโฟลเดอร์ใน Explorer แล้ว')).toBeInTheDocument();
     });
+  });
+
+  it('filters transcript by active speakers, hides unused default speakers, renames speakers in Manage panel, and exports standalone transcript.pdf', async () => {
+    const snap = buildDemoSnapshot('default');
+    const selected = snap.selectedMeeting!;
+    const renamedSnap: MeetingSnapshot = {
+      ...snap,
+      selectedMeeting: {
+        ...selected,
+        speakers: {
+          ...selected.speakers,
+          Me: 'สุกภัทร (Tech Lead)',
+        },
+        speakersUpdatedAt: '2026-12-17T10:00:00.000Z',
+        hasTranscriptPdf: true,
+        transcriptPdfUpdatedAt: '2026-12-17T09:50:00.000Z',
+        transcriptPdfStale: true,
+        transcriptPdfStaleReason: 'speakers',
+      },
+    };
+    const exportedTxSnap: MeetingSnapshot = {
+      ...renamedSnap,
+      selectedMeeting: {
+        ...renamedSnap.selectedMeeting!,
+        hasTranscriptPdf: true,
+        transcriptPdfUpdatedAt: '2026-12-17T10:05:00.000Z',
+        transcriptPdfStale: false,
+        transcriptPdfStaleReason: null,
+        transcriptPdfPath: `${snap.projectPath}/docs/meetings/${selected.id}/transcript.pdf`,
+      },
+    };
+
+    const bridge = makeMockBridge(snap);
+    bridge.updateMeta = vi.fn().mockResolvedValue(renamedSnap);
+    bridge.exportPdf = vi.fn().mockResolvedValue({
+      pdfPath: `${snap.projectPath}/docs/meetings/${selected.id}/transcript.pdf`,
+      kind: 'transcript',
+      sizeBytes: 31200,
+      updatedAt: '2026-12-17T10:05:00.000Z',
+      includeTranscript: true,
+      snapshot: exportedTxSnap,
+    });
+    bridge.openPdf = vi.fn().mockResolvedValue({
+      ok: true,
+      openedPath: `${snap.projectPath}/docs/meetings/${selected.id}/transcript.pdf`,
+      message: null,
+    });
+
+    render(<App initialSnapshot={snap} injectedBridge={bridge} />);
+    fireEvent.click(screen.getByRole('tab', { name: /บทสนทนา/i }));
+
+    // Active speakers only (3 speakers in demo fixture; unused default 'Speaker' key is hidden)
+    expect(screen.getByText('ผู้พูด 3 คน')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Speaker$/i })).not.toBeInTheDocument();
+
+    // Filter by Speaker 2 (คุณนก)
+    const nokChip = screen.getByRole('button', { name: /คุณนก \(Backend Engineer\)/ });
+    fireEvent.click(nokChip);
+    expect(nokChip).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('แสดง 1/5 ช่วง')).toBeInTheDocument();
+    expect(screen.getByText(/GiST Index/)).toBeInTheDocument();
+    expect(screen.queryByText(/สวัสดีครับ วันนี้สรุป Scope/)).not.toBeInTheDocument();
+
+    // Search non-matching text -> filtered empty state with 1-click reset
+    const searchInput = screen.getByLabelText('ค้นหาคำพูดหรือชื่อผู้พูด');
+    fireEvent.change(searchInput, { target: { value: 'คำที่ไม่มีอยู่จริง' } });
+    expect(screen.getByText('ไม่พบคำพูดที่ตรงกับเงื่อนไขการกรอง')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'ล้างตัวกรองทั้งหมด' }));
+    expect(screen.getByText(/สวัสดีครับ วันนี้สรุป Scope/)).toBeInTheDocument();
+
+    // Open Manage Speakers panel -> rename Me -> save
+    fireEvent.click(screen.getByRole('button', { name: /จัดการชื่อ/ }));
+    const meInput = screen.getByLabelText('ชื่อผู้พูดสำหรับ Me');
+    fireEvent.change(meInput, { target: { value: 'สุกภัทร (Tech Lead)' } });
+    fireEvent.click(screen.getByRole('button', { name: 'บันทึกชื่อผู้พูด' }));
+
+    await waitFor(() => {
+      expect(bridge.updateMeta).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: selected.id,
+        speakers: expect.objectContaining({ Me: 'สุกภัทร (Tech Lead)' }),
+      });
+      expect(screen.getByText('ชื่อผู้พูดอัปเดตใหม่')).toBeInTheDocument();
+    });
+
+    // Export standalone transcript.pdf -> opens & reveals transcript.pdf
+    fireEvent.click(screen.getByRole('button', { name: /อัปเดต PDF/ }));
+    await waitFor(() => {
+      expect(bridge.exportPdf).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: selected.id,
+        kind: 'transcript',
+      });
+      expect(screen.getByRole('button', { name: /เปิด PDF/ })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /เปิด PDF/ }));
+    await waitFor(() => {
+      expect(bridge.openPdf).toHaveBeenCalledWith({
+        projectPath: snap.projectPath,
+        meetingId: selected.id,
+        kind: 'transcript',
+        mode: 'open',
+      });
+    });
+  });
+
+  it('shows mode mismatch badge when switching Summary PDF mode and disables summary+transcript when no transcript exists', () => {
+    const base = buildDemoSnapshot('default');
+    const exportedSummaryOnly: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...base.selectedMeeting!,
+        hasPdfReport: true,
+        pdfReportIncludesTranscript: false,
+        pdfReportUpdatedAt: '2026-12-17T09:00:00.000Z',
+        pdfReportStale: false,
+      },
+    };
+    const bridge = makeMockBridge(exportedSummaryOnly);
+    const view1 = render(<App initialSnapshot={exportedSummaryOnly} injectedBridge={bridge} />);
+
+    expect(screen.getByRole('radio', { name: 'เฉพาะสรุป' })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('radio', { name: 'สรุป + บทสนทนา' }));
+    expect(screen.getByText('สลับโหมดแล้ว — กดอัปเดต')).toBeInTheDocument();
+    view1.unmount();
+
+    // Summary without transcript -> disables "สรุป + บทสนทนา"
+    const noTxSnap: MeetingSnapshot = {
+      ...base,
+      selectedMeeting: {
+        ...base.selectedMeeting!,
+        hasTranscript: false,
+        transcriptSegments: [],
+        transcriptMarkdown: '',
+      },
+    };
+    render(<App initialSnapshot={noTxSnap} injectedBridge={makeMockBridge(noTxSnap)} />);
+    expect(screen.getByRole('radio', { name: 'สรุป + บทสนทนา' })).toBeDisabled();
+  });
+
+  it('supports Live Incremental mode toggle before recording, 3-tab LiveConsole during recording, pause/resume control, and Live Draft polish CTA', async () => {
+    // 1. Toggle pill "สรุปสดระหว่างอัด" passes liveMode: true into startRecording
+    const emptySnap = buildDemoSnapshot('empty');
+    const prepBridge = makeMockBridge(emptySnap);
+    const view1 = render(<App initialSnapshot={emptySnap} injectedBridge={prepBridge} />);
+
+    const liveSwitch = screen.getByRole('switch', { name: /สรุปสดระหว่างอัด/ });
+    expect(liveSwitch).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByLabelText('ความเร็วสรุปสด')).not.toBeInTheDocument();
+    fireEvent.click(liveSwitch);
+    expect(liveSwitch).toHaveAttribute('aria-checked', 'true');
+
+    const presetSelect = screen.getByLabelText('ความเร็วสรุปสด');
+    fireEvent.change(presetSelect, { target: { value: 'balanced' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /อัดเสียงประชุม/ }));
+    await waitFor(() => {
+      expect(prepBridge.startRecording).toHaveBeenCalledWith(
+        expect.objectContaining({
+          liveMode: true,
+          liveSpeedPreset: 'balanced',
+        })
+      );
+    });
+    view1.unmount();
+
+    // 2. Active live recording renders Live status bar (with updated clock + countdown) + 3 tabs + Pause Live button
+    const recBase = buildDemoSnapshot('recording');
+    const activeMeeting = {
+      ...recBase.meetings[0],
+      summaryStage: 'live_draft' as const,
+      summaryMarkdown: '# สรุปสด\n\n- ประเด็นทดสอบ Live Incremental',
+      transcriptSegments: [
+        { startSec: 12, endSec: 25, speakerKey: 'Me', text: 'ข้อความสดช่วงแรก', sessionIndex: 1 },
+      ],
+    };
+    const liveRecSnap: MeetingSnapshot = {
+      ...recBase,
+      recording: {
+        ...recBase.recording,
+        isRecording: true,
+        state: 'recording',
+        elapsedSec: 75,
+        liveMode: true,
+        meetingId: activeMeeting.id,
+      },
+      meetings: [activeMeeting, ...recBase.meetings.slice(1)],
+      selectedMeeting: activeMeeting,
+      livePipeline: {
+        meetingId: activeMeeting.id,
+        enabled: true,
+        paused: false,
+        userPaused: false,
+        status: 'listening',
+        sttEngine: 'local_whisper',
+        summaryEngine: 'agy_cli',
+        liveSpeedPreset: 'fast',
+        liveChunkSeconds: 60,
+        summaryEveryChunks: 2,
+        pendingChunkCount: 0,
+        processedChunks: 2,
+        skippedSilentChunks: 1,
+        lastSummaryAt: '2026-12-20T10:30:15.000Z',
+        progressMessage: 'กำลังรอครบช่วงเสียง (60 วิ/รอบ)...',
+        logs: [],
+      },
+    };
+    const liveBridge = makeMockBridge(liveRecSnap);
+    liveBridge.setLiveProcessing = vi.fn().mockResolvedValue(liveRecSnap);
+    const view2 = render(<App initialSnapshot={liveRecSnap} injectedBridge={liveBridge} />);
+
+    expect(screen.getByText(/ประเด็นทดสอบ Live Incremental/)).toBeInTheDocument();
+    expect(screen.getByText(/ประมวลผลแล้ว 2 ช่วง/)).toBeInTheDocument();
+    expect(screen.getByText(/รอบถัดไป ~45 วิ/)).toBeInTheDocument();
+    expect(screen.getByText(/อัปเดต \d{2}:\d{2}:\d{2}/)).toBeInTheDocument();
+
+    // Switch to live transcript tab
+    fireEvent.click(screen.getByRole('tab', { name: /บทสนทนาสด/ }));
+    expect(screen.getByText('ข้อความสดช่วงแรก')).toBeInTheDocument();
+
+    // Pause live processing mid-meeting
+    fireEvent.click(screen.getByRole('button', { name: /พักสรุปสด/ }));
+    await waitFor(() => {
+      expect(liveBridge.setLiveProcessing).toHaveBeenCalledWith({
+        projectPath: liveRecSnap.projectPath,
+        meetingId: activeMeeting.id,
+        action: 'pause',
+      });
+    });
+    view2.unmount();
+
+    // 3. Post-recording SummaryView shows LIVE DRAFT banner + 1-click Final Polish button
+    const draftBase = buildDemoSnapshot('default');
+    const draftSnap: MeetingSnapshot = {
+      ...draftBase,
+      selectedMeeting: {
+        ...draftBase.selectedMeeting!,
+        summaryStage: 'live_draft',
+        hasPdfReport: false,
+      },
+    };
+    const draftBridge = makeMockBridge(draftSnap);
+    render(<App initialSnapshot={draftSnap} injectedBridge={draftBridge} />);
+    expect(screen.getByText('LIVE DRAFT')).toBeInTheDocument();
+    const polishBtn = screen.getByRole('button', { name: /เรียบเรียงฉบับสมบูรณ์/ });
+    expect(polishBtn).toBeInTheDocument();
+  });
+
+  it('keeps live Draft and livePipeline visible across 500ms polls after starting a new live recording from an older meeting', async () => {
+    const initialSnap = buildDemoSnapshot('default');
+    const oldMeetingId = initialSnap.selectedMeeting!.id;
+    const newRecMeeting = {
+      ...initialSnap.meetings[0],
+      id: '2026-12-20_brand-new-live',
+      title: 'Brand New Live Session',
+      status: 'recording',
+      summaryStage: 'live_draft' as const,
+      summaryMarkdown: '# สรุปสดใหม่\n\n- เนื้อหาสดต้องไม่หายตอน poll',
+      transcriptSegments: [
+        { startSec: 5, endSec: 15, speakerKey: 'Me', text: 'บทสนทนาสดใหม่', sessionIndex: 1 },
+      ],
+    };
+    const recordingSnap: MeetingSnapshot = {
+      ...initialSnap,
+      recording: {
+        ...initialSnap.recording,
+        isRecording: true,
+        state: 'recording',
+        meetingId: newRecMeeting.id,
+        title: newRecMeeting.title,
+        source: 'both',
+        micMuted: false,
+        liveMode: true,
+        elapsedSec: 65,
+      },
+      meetings: [newRecMeeting, ...initialSnap.meetings],
+      selectedMeeting: newRecMeeting,
+      livePipeline: {
+        meetingId: newRecMeeting.id,
+        enabled: true,
+        paused: false,
+        userPaused: false,
+        status: 'listening',
+        sttEngine: 'antigravity_native',
+        summaryEngine: 'agy_cli',
+        liveChunkSeconds: 180,
+        summaryEveryChunks: 1,
+        pendingChunkCount: 0,
+        processedChunks: 1,
+        skippedSilentChunks: 0,
+        progressMessage: 'กำลังรอครบช่วงเสียง (180 วิ/รอบ)...',
+        logs: [],
+      },
+    };
+
+    const bridge = makeMockBridge(initialSnap);
+    bridge.startRecording = vi.fn().mockResolvedValue(recordingSnap);
+    bridge.fetchSnapshot = vi.fn().mockImplementation(async (params) => {
+      // Simulate server returning old meeting if stale meetingId were sent
+      if (params?.meetingId && params.meetingId !== newRecMeeting.id) {
+        return {
+          ...recordingSnap,
+          selectedMeeting: initialSnap.selectedMeeting,
+          livePipeline: null,
+        };
+      }
+      return recordingSnap;
+    });
+
+    render(<App initialSnapshot={initialSnap} injectedBridge={bridge} />);
+    expect(oldMeetingId).not.toBe(newRecMeeting.id);
+
+    // Click header "อัดประชุมใหม่" -> enable Live -> click "อัดเสียงประชุม"
+    fireEvent.click(screen.getAllByRole('button', { name: 'อัดประชุมใหม่' })[0]);
+    fireEvent.click(screen.getByRole('switch', { name: /สรุปสดระหว่างอัด/ }));
+    fireEvent.click(screen.getByRole('button', { name: /อัดเสียงประชุม/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/เนื้อหาสดต้องไม่หายตอน poll/)).toBeInTheDocument();
+    });
+
+    // Wait for at least one 500ms poll tick and confirm it requested newRecMeeting.id (not oldMeetingId) and kept Live Draft visible
+    await waitFor(
+      () => {
+        expect(bridge.fetchSnapshot).toHaveBeenCalledWith(
+          expect.objectContaining({ meetingId: newRecMeeting.id })
+        );
+      },
+      { timeout: 2000 }
+    );
+    expect(screen.getByText(/เนื้อหาสดต้องไม่หายตอน poll/)).toBeInTheDocument();
+    expect(screen.getByText(/ประมวลผลแล้ว 1 ช่วง/)).toBeInTheDocument();
   });
 });

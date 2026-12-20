@@ -1,16 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Bookmark, MeetingGroup, RecordingStatus } from '../schema/meeting-schema';
+import type {
+  Bookmark,
+  LivePipelineStatus,
+  MeetingGroup,
+  MeetingItem,
+  RecordingStatus,
+} from '../schema/meeting-schema';
 import { EditableTitle } from './EditableTitle';
+import { MarkdownView } from './MarkdownView';
 import {
+  AlertIcon,
   FileTextIcon,
   FolderIcon,
   MicIcon,
   MicOffIcon,
   PauseIcon,
   PlayIcon,
+  RefreshIcon,
   StopSquareIcon,
   TrashIcon,
   UploadIcon,
+  WaveformIcon,
 } from './Icons';
 
 interface TemplateOpt {
@@ -40,6 +50,11 @@ interface LiveConsoleProps {
   title: string;
   source: string;
   startMicMuted: boolean;
+  liveMode?: boolean;
+  liveSpeedPreset?: 'fast' | 'balanced' | 'saver' | 'custom';
+  liveModeHint?: string;
+  livePipeline?: LivePipelineStatus | null;
+  activeMeeting?: MeetingItem | null;
   template: string;
   language: string;
   groupId?: string | null;
@@ -48,6 +63,10 @@ interface LiveConsoleProps {
   onCancelAppend?: () => void;
   onSourceChange: (val: string) => void;
   onStartMicMutedChange: (val: boolean) => void;
+  onLiveModeChange?: (val: boolean) => void;
+  onLiveSpeedPresetChange?: (preset: 'fast' | 'balanced' | 'saver') => void;
+  onSetLiveProcessing?: (action: 'pause' | 'resume' | 'retry') => void;
+  onSetupAgy?: (action: 'auto' | 'login' | 'check') => void;
   onToggleMicMuted: (muted: boolean) => void;
   onTemplateChange: (val: string) => void;
   onLanguageChange: (val: string) => void;
@@ -101,6 +120,11 @@ export function LiveConsole({
   title,
   source,
   startMicMuted,
+  liveMode = false,
+  liveSpeedPreset = 'fast',
+  liveModeHint = '',
+  livePipeline = null,
+  activeMeeting = null,
   template,
   language,
   groupId = null,
@@ -109,6 +133,10 @@ export function LiveConsole({
   onCancelAppend,
   onSourceChange,
   onStartMicMutedChange,
+  onLiveModeChange,
+  onLiveSpeedPresetChange,
+  onSetLiveProcessing,
+  onSetupAgy,
   onToggleMicMuted,
   onTemplateChange,
   onLanguageChange,
@@ -130,8 +158,36 @@ export function LiveConsole({
   const [showPathImport, setShowPathImport] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
   const [isDragging, setIsDragging] = useState(false);
+  const [liveTab, setLiveTab] = useState<'summary' | 'transcript' | 'bookmarks'>('summary');
   const [waveHistory, setWaveHistory] = useState<number[]>(() => Array(20).fill(0.12));
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const isLiveActive = Boolean(recording.isRecording && (recording.liveMode || livePipeline?.enabled));
+  const liveSegments = activeMeeting?.transcriptSegments || [];
+  const liveSummaryMd = activeMeeting?.summaryMarkdown || '';
+  const liveSpeakers = activeMeeting?.speakers || {};
+  const liveChunkSec = livePipeline?.liveChunkSeconds || 60;
+  const nextChunkEtaSec =
+    isLiveActive &&
+    recording.state === 'recording' &&
+    !livePipeline?.paused &&
+    liveChunkSec > 0
+      ? Math.max(1, liveChunkSec - (Math.floor(recording.elapsedSec || 0) % liveChunkSec))
+      : null;
+  const lastLiveUpdateIso = livePipeline?.lastSummaryAt || livePipeline?.lastTranscriptAt || null;
+  const lastLiveUpdateClock = (() => {
+    if (!lastLiveUpdateIso) return null;
+    const d = new Date(lastLiveUpdateIso);
+    if (Number.isNaN(d.getTime())) return null;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  })();
+
+  useEffect(() => {
+    if (livePipeline?.degradedReason && !liveSummaryMd && liveTab === 'summary') {
+      setLiveTab('transcript');
+    }
+  }, [livePipeline?.degradedReason, liveSummaryMd, liveTab]);
 
   useEffect(() => {
     if (!recording.isRecording) return;
@@ -224,6 +280,40 @@ export function LiveConsole({
               <MicOffIcon size={13} />
               <span>เริ่มแบบปิดไมค์ไว้ก่อน</span>
             </button>
+          )}
+
+          {onLiveModeChange && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={liveMode}
+              className={`ms-prop-pill ms-toggle-pill ${liveMode ? 'active' : ''}`}
+              title={
+                liveModeHint ||
+                'ถอดเสียงและอัปเดตสรุปประชุมสดอัตโนมัติระหว่างอัด (Live Incremental)'
+              }
+              onClick={() => onLiveModeChange(!liveMode)}
+            >
+              <WaveformIcon size={13} />
+              <span>สรุปสดระหว่างอัด</span>
+            </button>
+          )}
+
+          {liveMode && onLiveSpeedPresetChange && (
+            <label className="ms-prop-pill" title={liveModeHint || 'ความเร็วการอัปเดตสรุปสด'}>
+              <select
+                aria-label="ความเร็วสรุปสด"
+                className="ms-inline-select"
+                value={liveSpeedPreset === 'custom' ? 'fast' : liveSpeedPreset}
+                onChange={(e) =>
+                  onLiveSpeedPresetChange(e.target.value as 'fast' | 'balanced' | 'saver')
+                }
+              >
+                <option value="fast">เร็ว (60s / 30s)</option>
+                <option value="balanced">สมดุล (120s / 60s)</option>
+                <option value="saver">ประหยัดโควต้า (180s)</option>
+              </select>
+            </label>
           )}
 
           {!isAppendPrep && (
@@ -546,7 +636,210 @@ export function LiveConsole({
               </div>
             </div>
 
-            {bookmarks.length > 0 && (
+            {isLiveActive && (
+              <div className="ms-live-panel">
+                <div className="ms-live-status-bar" role="status" aria-live="polite">
+                  <div className="ms-live-status-left">
+                    <span
+                      className={`ms-status-dot ${
+                        livePipeline?.status === 'paused_error'
+                          ? 'err'
+                          : livePipeline?.status === 'paused' || livePipeline?.status === 'degraded_transcript_only'
+                            ? 'warn'
+                            : 'live'
+                      }`}
+                    />
+                    <span className="ms-live-status-text">
+                      {livePipeline?.progressMessage || 'กำลังรอครบช่วงเสียงเพื่อสรุปสด...'}
+                    </span>
+                    {livePipeline && livePipeline.processedChunks > 0 && (
+                      <span className="ms-live-chip">
+                        ประมวลผลแล้ว {livePipeline.processedChunks} ช่วง
+                      </span>
+                    )}
+                    {lastLiveUpdateClock && (
+                      <span className="ms-live-chip">
+                        อัปเดต {lastLiveUpdateClock}
+                      </span>
+                    )}
+                    {nextChunkEtaSec !== null &&
+                      (livePipeline?.status === 'listening' ||
+                        livePipeline?.status === 'degraded_transcript_only') && (
+                        <span className="ms-live-chip">
+                          รอบถัดไป ~{nextChunkEtaSec} วิ
+                        </span>
+                      )}
+                    {livePipeline && livePipeline.pendingChunkCount > 0 && (
+                      <span className="ms-live-chip">
+                        รอคิว {livePipeline.pendingChunkCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="ms-live-status-actions">
+                    {livePipeline?.needsAuth && onSetupAgy && (
+                      <button
+                        type="button"
+                        className="ms-btn sm primary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => onSetupAgy('login')}
+                      >
+                        ล็อกอิน agy
+                      </button>
+                    )}
+                    {onSetLiveProcessing && livePipeline && (
+                      livePipeline.status === 'paused_error' ? (
+                        <button
+                          type="button"
+                          className="ms-btn sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => onSetLiveProcessing('retry')}
+                        >
+                          <RefreshIcon size={12} />
+                          ลองใหม่
+                        </button>
+                      ) : livePipeline.paused ? (
+                        <button
+                          type="button"
+                          className="ms-btn sm primary"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => onSetLiveProcessing('resume')}
+                        >
+                          <PlayIcon size={12} />
+                          เปิดสรุปสดต่อ
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ms-btn sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => onSetLiveProcessing('pause')}
+                        >
+                          <PauseIcon size={12} />
+                          พักสรุปสด
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {livePipeline?.degradedReason && (
+                  <div className="ms-live-degraded-note">
+                    <AlertIcon size={12} />
+                    <span>{livePipeline.degradedReason}</span>
+                  </div>
+                )}
+
+                <div className="ms-live-tabs" role="tablist" aria-label="มุมมองระหว่างอัดเสียงสด">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={liveTab === 'summary'}
+                    className={`ms-live-tab ${liveTab === 'summary' ? 'active' : ''}`}
+                    onClick={() => setLiveTab('summary')}
+                  >
+                    สรุปสด (Live)
+                    {liveSummaryMd && <span className="ms-live-badge">DRAFT</span>}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={liveTab === 'transcript'}
+                    className={`ms-live-tab ${liveTab === 'transcript' ? 'active' : ''}`}
+                    onClick={() => setLiveTab('transcript')}
+                  >
+                    บทสนทนาสด
+                    {liveSegments.length > 0 && (
+                      <span className="ms-live-count">{liveSegments.length}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={liveTab === 'bookmarks'}
+                    className={`ms-live-tab ${liveTab === 'bookmarks' ? 'active' : ''}`}
+                    onClick={() => setLiveTab('bookmarks')}
+                  >
+                    โน้ต / บุ๊กมาร์ก
+                    {bookmarks.length > 0 && (
+                      <span className="ms-live-count">{bookmarks.length}</span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="ms-live-tab-body">
+                  {liveTab === 'summary' && (
+                    liveSummaryMd ? (
+                      <div className="ms-live-summary-card">
+                        <div className="ms-live-summary-meta">
+                          <span className="ms-live-badge">LIVE DRAFT</span>
+                          <span>
+                            อัปเดตอัตโนมัติระหว่างอัด — จะเรียบเรียงฉบับสมบูรณ์และสร้าง PDF หลังกดหยุด
+                          </span>
+                        </div>
+                        <MarkdownView content={liveSummaryMd} />
+                      </div>
+                    ) : (
+                      <div className="ms-live-empty">
+                        {livePipeline?.degradedReason
+                          ? 'โหมดนี้ทำงานเฉพาะบทสนทนาสด — สลับไปแท็บ "บทสนทนาสด" เพื่อดูข้อความไหลตามเวลาจริง'
+                          : `กำลังรอครบช่วงเสียงแรก (${livePipeline?.liveChunkSeconds || 60} วิ) เพื่อสร้างสรุปสด (Live Draft)...`}
+                      </div>
+                    )
+                  )}
+
+                  {liveTab === 'transcript' && (
+                    liveSegments.length > 0 ? (
+                      <div className="ms-live-transcript-list">
+                        {liveSegments.map((seg, idx) => {
+                          const label = liveSpeakers[seg.speakerKey] || seg.speakerKey;
+                          return (
+                            <div key={`${seg.sessionIndex}-${seg.startSec}-${idx}`} className="ms-live-seg-row">
+                              <span className="ms-ts">{formatTime(seg.startSec)}</span>
+                              <span className="ms-live-speaker">{label}</span>
+                              <span className="ms-live-seg-text">{seg.text}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="ms-live-empty">
+                        ยังไม่มีบทสนทนาที่ถอดแล้ว — ข้อความจะปรากฏอัตโนมัติทันทีที่จบช่วงเสียงแรก
+                      </div>
+                    )
+                  )}
+
+                  {liveTab === 'bookmarks' && (
+                    bookmarks.length > 0 ? (
+                      <div className="ms-timeline">
+                        {bookmarks.map((bm) => (
+                          <div key={bm.id} className="ms-timeline-row">
+                            <span className="ms-ts">{bm.timestamp}</span>
+                            <div className="ms-timeline-body">
+                              <span className="ms-tag-text">{bm.tag}</span>
+                              {bm.text}
+                            </div>
+                            <button
+                              type="button"
+                              className="ms-icon-btn"
+                              aria-label="ลบโน้ต"
+                              onClick={() => onDeleteBookmark(bm.id)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="ms-live-empty">
+                        ยังไม่มีโน้ตหรือบุ๊กมาร์ก — พิมพ์ด้านบนแล้วกด Enter เพื่อปักหมุดได้ทันที
+                      </div>
+                    )
+                  )}
+                </div>
+              </div>
+            )}
+
+            {!isLiveActive && bookmarks.length > 0 && (
               <div className="ms-timeline">
                 {bookmarks.map((bm) => (
                   <div key={bm.id} className="ms-timeline-row">

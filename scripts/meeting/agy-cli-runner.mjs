@@ -23,6 +23,9 @@ const MCP_PERMISSION_ERROR_RE =
 const UNSUPPORTED_SETTINGS_FLAG_RE =
   /(?:flag provided but not defined|unknown flag|unrecognized (?:option|flag))[^\n]*-?-?settings\b/i;
 
+const MEDIA_BUDGET_ERROR_RE =
+  /(request inline media budget exceeded|request media exceeds limit|mediaresolve[\s\S]{0,80}budget exceeded)/i;
+
 function expandHome(rawPath) {
   const trimmed = String(rawPath || '').trim();
   if (!trimmed) return '';
@@ -180,6 +183,10 @@ export function isUnsupportedSettingsFlagError(text) {
   return UNSUPPORTED_SETTINGS_FLAG_RE.test(String(text || ''));
 }
 
+export function isMediaBudgetError(text) {
+  return MEDIA_BUDGET_ERROR_RE.test(String(text || ''));
+}
+
 /**
  * Least-privilege session-only settings passed via `agy --settings` (never persisted)
  * so headless `agy -p` can call Along Meeting's own MCP tools without interactive prompts
@@ -212,9 +219,12 @@ function describeToolStep(toolName, argsObj) {
   if (cleanName.includes('read_file') || cleanName.includes('view_file')) {
     const chunkMatch = argsStr.match(/chunk-(\d+)/i);
     if (chunkMatch) {
+      const partMatch = argsStr.match(/chunk-\d+-part-(\d+)/i);
       const fileMatch = argsStr.match(/(chunk-\d+[^"'\\\s]*)/i);
       return {
-        message: `กำลังฟังไฟล์เสียง Chunk #${Number(chunkMatch[1])}...`,
+        message: partMatch
+          ? `กำลังฟังไฟล์เสียง Chunk #${Number(chunkMatch[1])} (ส่วนที่ ${Number(partMatch[1])})...`
+          : `กำลังฟังไฟล์เสียง Chunk #${Number(chunkMatch[1])}...`,
         detail: fileMatch ? fileMatch[1] : null,
       };
     }
@@ -761,6 +771,7 @@ export class AgyCliRunner {
           stderr: stderrText.trim(),
           needsAuth: isAuthRequiredError(msg),
           needsMcpPermission: isMcpPermissionError(msg),
+          mediaBudgetExceeded: isMediaBudgetError(msg),
         });
       });
 
@@ -793,6 +804,7 @@ export class AgyCliRunner {
 
         const needsAuth = isAuthRequiredError(combinedDiagnostic);
         const needsMcpPermission = isMcpPermissionError(combinedDiagnostic);
+        const mediaBudgetExceeded = isMediaBudgetError(combinedDiagnostic);
         finalize({
           exitCode: typeof code === 'number' ? code : null,
           signal: signal || null,
@@ -800,6 +812,7 @@ export class AgyCliRunner {
           stderr: stderrText.trim(),
           needsAuth,
           needsMcpPermission,
+          mediaBudgetExceeded,
         });
       });
 

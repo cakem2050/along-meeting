@@ -4,6 +4,12 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  createHttpHostApp,
+  getDesktopHostConfig,
+  postNativeDesktopMessage,
+  subscribeDesktopEvents,
+} from './bridge/http-host-adapter';
 import { createMeetingBridge, type HostAppLike, type MeetingBridge } from './bridge/meeting-bridge';
 import {
   CheckIcon,
@@ -13,7 +19,6 @@ import {
   PinIcon,
   PlayIcon,
   PlusIcon,
-  SearchIcon,
   SettingsIcon,
   SidebarIcon,
   TrashIcon,
@@ -23,11 +28,11 @@ import {
 import { resolvePrimaryAudioFile } from './audio/playlist';
 import { EditableTitle } from './components/EditableTitle';
 import { LiveConsole } from './components/LiveConsole';
-import { MarkdownView } from './components/MarkdownView';
 import { MeetingSidebar } from './components/MeetingSidebar';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { SettingsModal, type SettingsDraft } from './components/SettingsModal';
 import { SummaryView, type BgAgentJobState } from './components/SummaryView';
+import { TranscriptView } from './components/TranscriptView';
 import {
   UnifiedAudioPlayer,
   type ActiveAudioChunkState,
@@ -146,6 +151,10 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const [newTitle, setNewTitle] = useState('');
   const [recSource, setRecSource] = useState(effectiveInitial?.config.defaultSource || 'both');
   const [startMicMuted, setStartMicMuted] = useState(false);
+  const [liveMode, setLiveMode] = useState(Boolean(effectiveInitial?.config.liveModeEnabled));
+  const [liveSpeedPreset, setLiveSpeedPreset] = useState<'fast' | 'balanced' | 'saver' | 'custom'>(
+    effectiveInitial?.config.liveSpeedPreset || 'fast'
+  );
   const [recTemplate, setRecTemplate] = useState(effectiveInitial?.config.defaultTemplate || 'general_mom');
   const [recLanguage, setRecLanguage] = useState(effectiveInitial?.config.defaultLanguage || 'th');
   const [recGroupId, setRecGroupId] = useState<string | null>(null);
@@ -157,9 +166,6 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   );
   const [summaryTemplate, setSummaryTemplate] = useState(
     effectiveInitial?.selectedMeeting?.template || 'general_mom'
-  );
-  const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>(
-    effectiveInitial?.selectedMeeting?.speakers || {}
   );
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [bmText, setBmText] = useState('');
@@ -191,10 +197,16 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     defaultTemplate: 'general_mom',
     defaultLanguage: 'th',
     chunkSeconds: 300,
+    liveSpeedPreset: 'fast',
+    liveChunkSecondsFast: 30,
+    liveChunkSecondsNative: 60,
+    liveSummaryEveryChunks: 2,
+    liveAutoFinalPolish: true,
     whisperBinaryPath: '',
     whisperModelPath: '',
     agyCliPath: '',
     agyCliModel: '',
+    liveAgyCliModel: '',
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
     antigravityModel: 'pro',
@@ -222,19 +234,106 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     setSnapshot(next);
     if (next.recording.isRecording) {
       setStageMode('new_session');
+      if (next.recording.meetingId) {
+        setSelectedMeetingId(next.recording.meetingId);
+      }
     } else if (next.selectedMeeting) {
       setSelectedMeetingId(next.selectedMeeting.id);
       setSummaryTemplate(next.selectedMeeting.template || 'general_mom');
-      setSpeakerDraft(next.selectedMeeting.speakers || {});
     }
     setLoading(false);
   }, []);
 
-  // Connect MCP App SDK
+  const desktopHostConfig = useMemo(
+    () => (effectiveInjectedBridge ? null : getDesktopHostConfig()),
+    [effectiveInjectedBridge]
+  );
+  const isMacosStandalone = Boolean(desktopHostConfig && desktopHostConfig.platform === 'macos');
+
+  // Connect Desktop Local HTTP Host OR MCP App SDK
   useEffect(() => {
     if (effectiveInjectedBridge) {
       if (effectiveInitial) applySnapshot(effectiveInitial);
       return;
+    }
+
+    if (desktopHostConfig) {
+      let cancelled = false;
+      const applySystemTheme = (explicitTheme?: 'dark' | 'light') => {
+        const dark =
+          explicitTheme !== undefined
+            ? explicitTheme === 'dark'
+            : typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+        const resolved = dark ? 'dark' : 'light';
+        applyDocumentTheme(resolved);
+        document.documentElement.setAttribute('data-theme', resolved);
+      };
+
+      applySystemTheme(desktopHostConfig.theme);
+      window.__ALONG_SET_THEME__ = (t) => applySystemTheme(t);
+
+      const mql = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-color-scheme: dark)') : null;
+      const onMediaChange = (ev: MediaQueryListEvent) => applySystemTheme(ev.matches ? 'dark' : 'light');
+      mql?.addEventListener?.('change', onMediaChange);
+
+      const httpHost = createHttpHostApp(desktopHostConfig);
+      appRef.current = httpHost;
+      setHostReady(true);
+      const initialBridge = createMeetingBridge(httpHost, true);
+
+      const refreshFromDesktop = (opts?: { projectPath?: string; meetingId?: string }) => {
+        void initialBridge
+          .fetchSnapshot({
+            ...(opts?.projectPath ? { projectPath: opts.projectPath } : {}),
+            ...(opts?.meetingId ? { meetingId: opts.meetingId } : {}),
+          })
+          .then((snap) => {
+            if (cancelled) return;
+            applySnapshot(snap);
+            if (!opts?.meetingId) {
+              setRecSource(snap.config.defaultSource);
+              setRecTemplate(snap.config.defaultTemplate);
+              setRecLanguage(snap.config.defaultLanguage);
+              setSelectedEngine(snap.config.defaultEngine);
+              setLiveMode(Boolean(snap.config.liveModeEnabled));
+              setLiveSpeedPreset(snap.config.liveSpeedPreset || 'fast');
+              setStageMode(snap.selectedMeeting && !snap.recording.isRecording ? 'meeting' : 'new_session');
+              if (window.innerWidth > 720 && snap.meetings.length > 0) {
+                setSidebarOpen(true);
+              }
+            } else {
+              setStageMode('meeting');
+            }
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setErrorMsg(err instanceof Error ? err.message : String(err));
+              setLoading(false);
+            }
+          });
+      };
+
+      refreshFromDesktop();
+
+      const unsubscribe = subscribeDesktopEvents(desktopHostConfig, (ev) => {
+        if (cancelled) return;
+        if (ev.event === 'focus_meeting') {
+          const projectPath = typeof ev.data.projectPath === 'string' ? ev.data.projectPath : undefined;
+          const meetingId = typeof ev.data.meetingId === 'string' ? ev.data.meetingId : undefined;
+          refreshFromDesktop({ projectPath, meetingId });
+          return;
+        }
+        if (ev.event === 'state_changed' || ev.event === 'whisper_download_progress') {
+          refreshFromDesktop();
+        }
+      });
+
+      return () => {
+        cancelled = true;
+        unsubscribe();
+        mql?.removeEventListener?.('change', onMediaChange);
+        delete window.__ALONG_SET_THEME__;
+      };
     }
 
     const mcpApp = new McpApp({ name: 'Along Meeting', version: __ALONG_MEETING_VERSION__ }, {});
@@ -249,6 +348,8 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         setRecTemplate(parsed.data.config.defaultTemplate);
         setRecLanguage(parsed.data.config.defaultLanguage);
         setSelectedEngine(parsed.data.config.defaultEngine);
+        setLiveMode(Boolean(parsed.data.config.liveModeEnabled));
+        setLiveSpeedPreset(parsed.data.config.liveSpeedPreset || 'fast');
         setStageMode(parsed.data.selectedMeeting && !parsed.data.recording.isRecording ? 'meeting' : 'new_session');
         if (window.innerWidth > 720 && parsed.data.meetings.length > 0) {
           setSidebarOpen(true);
@@ -288,6 +389,8 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
             setRecTemplate(snap.config.defaultTemplate);
             setRecLanguage(snap.config.defaultLanguage);
             setSelectedEngine(snap.config.defaultEngine);
+            setLiveMode(Boolean(snap.config.liveModeEnabled));
+            setLiveSpeedPreset(snap.config.liveSpeedPreset || 'fast');
             setStageMode(snap.selectedMeeting && !snap.recording.isRecording ? 'meeting' : 'new_session');
             if (window.innerWidth > 720 && snap.meetings.length > 0) {
               setSidebarOpen(true);
@@ -310,7 +413,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     return () => {
       cancelled = true;
     };
-  }, [effectiveInjectedBridge, effectiveInitial, applySnapshot]);
+  }, [effectiveInjectedBridge, effectiveInitial, desktopHostConfig, applySnapshot]);
 
   const isRecording = Boolean(snapshot?.recording.isRecording);
   const isTranscribing = snapshot?.transcriptionJob?.status === 'running';
@@ -335,6 +438,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   const hasRunningBgAgentJob = Boolean(
     effectiveBgAgentJob && effectiveBgAgentJob.status !== 'stopped'
   );
+  const hasActiveLivePipeline = Boolean(
+    snapshot?.livePipeline &&
+      snapshot.livePipeline.enabled &&
+      snapshot.livePipeline.status !== 'paused_error'
+  );
   const agyCliReady = Boolean(snapshot?.environment.agyCliReady);
   const canAutoDispatchBackground =
     agyCliReady ||
@@ -342,17 +450,28 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     Boolean(snapshot?.environment.conversationServiceReady);
 
   useEffect(() => {
-    if (!hostReady || demoMode || (!isRecording && !isTranscribing && !hasRunningBgAgentJob)) return;
-    const intervalMs = isRecording ? 500 : isTranscribing ? 1200 : 1800;
+    if (
+      !hostReady ||
+      demoMode ||
+      (!isRecording && !isTranscribing && !hasRunningBgAgentJob && !hasActiveLivePipeline)
+    ) {
+      return;
+    }
+    const intervalMs = isRecording ? 500 : isTranscribing ? 1200 : 1600;
     let cancelled = false;
     const timer = setInterval(async () => {
       if (pollInFlightRef.current || cancelled) return;
       pollInFlightRef.current = true;
       const seqBefore = snapshotSeqRef.current;
       try {
+        const pollMeetingId =
+          (isRecording && snapshot?.recording.meetingId) ||
+          selectedMeetingId ||
+          effectiveBgAgentJob?.meetingId ||
+          undefined;
         const next = await bridge.fetchSnapshot({
           projectPath: snapshot?.projectPath,
-          meetingId: selectedMeetingId || effectiveBgAgentJob?.meetingId || undefined,
+          meetingId: pollMeetingId,
         });
         if (cancelled || snapshotSeqRef.current !== seqBefore) return;
         setSnapshot(next);
@@ -407,9 +526,11 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     isRecording,
     isTranscribing,
     hasRunningBgAgentJob,
+    hasActiveLivePipeline,
     effectiveBgAgentJob,
     bridge,
     snapshot?.projectPath,
+    snapshot?.recording.meetingId,
     selectedMeetingId,
     showToast,
   ]);
@@ -451,6 +572,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     demoMode,
     bridge,
     snapshot?.projectPath,
+    snapshot?.recording.meetingId,
     selectedMeetingId,
     showToast,
   ]);
@@ -559,6 +681,9 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         ...(startMicMuted && (recSource === 'both' || recSource === 'mic')
           ? { startMicMuted: true }
           : {}),
+        liveMode,
+        ...(liveMode ? { liveSpeedPreset } : {}),
+        engine: selectedEngine,
       })
     );
     if (res) {
@@ -566,6 +691,27 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
       setRecGroupId(null);
       setAppendTargetId(null);
       setStageMode('new_session');
+    }
+  };
+
+  const handleSetLiveProcessing = async (action: 'pause' | 'resume' | 'retry') => {
+    const meetingId = snapshot?.recording.meetingId || selected?.id;
+    if (!meetingId || !bridge.setLiveProcessing) return;
+    const res = await runAction('live_ctrl', () =>
+      bridge.setLiveProcessing!({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        action,
+      })
+    );
+    if (res) {
+      showToast(
+        action === 'pause'
+          ? 'พักการสรุปสดชั่วคราวแล้ว (ยังอัดเสียงต่อปกติ)'
+          : action === 'retry'
+            ? 'กำลังลองรันสรุปสดใหม่...'
+            : 'เปิดการสรุปสดต่อแล้ว'
+      );
     }
   };
 
@@ -1162,10 +1308,16 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
         defaultTemplate: snapshot.config.defaultTemplate,
         defaultLanguage: snapshot.config.defaultLanguage,
         chunkSeconds: snapshot.config.chunkSeconds,
+        liveSpeedPreset: snapshot.config.liveSpeedPreset || 'fast',
+        liveChunkSecondsFast: snapshot.config.liveChunkSecondsFast ?? 30,
+        liveChunkSecondsNative: snapshot.config.liveChunkSecondsNative ?? 60,
+        liveSummaryEveryChunks: snapshot.config.liveSummaryEveryChunks ?? 2,
+        liveAutoFinalPolish: snapshot.config.liveAutoFinalPolish !== false,
         whisperBinaryPath: snapshot.config.whisperBinaryPath,
         whisperModelPath: snapshot.config.whisperModelPath,
         agyCliPath: snapshot.config.agyCliPath || '',
         agyCliModel: snapshot.config.agyCliModel || '',
+        liveAgyCliModel: snapshot.config.liveAgyCliModel || '',
         geminiApiKey: snapshot.config.geminiApiKeyMasked || '',
         geminiModel: snapshot.config.geminiModel,
         antigravityModel: snapshot.config.antigravityModel || 'pro',
@@ -1185,12 +1337,13 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
       const res = await bridge.exportPdf({
         projectPath: snapshot?.projectPath,
         meetingId: meeting.id,
+        kind: 'report',
         includeTranscript,
       });
       setSnapshot(res.snapshot);
       const baseMsg = includeTranscript
-        ? 'สร้างรายงาน PDF พร้อม Transcript แล้ว'
-        : 'สร้างรายงาน PDF เรียบร้อยแล้ว';
+        ? 'สร้างรายงาน PDF (สรุป + บทสนทนา) แล้ว'
+        : 'สร้างรายงาน PDF (เฉพาะสรุปประชุม) แล้ว';
       const warningText = res.warnings && res.warnings.length > 0 ? ` (${res.warnings[0]})` : '';
       showToast(`${baseMsg}${warningText}`);
     } catch (err) {
@@ -1200,18 +1353,61 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     }
   };
 
-  const handleOpenPdf = async (meeting: MeetingItem, mode: 'open' | 'reveal') => {
+  const handleExportTranscriptPdf = async (meeting: MeetingItem) => {
+    if (!bridge.exportPdf) return;
+    setBusyAction('export_transcript_pdf');
+    setErrorMsg(null);
+    try {
+      const res = await bridge.exportPdf({
+        projectPath: snapshot?.projectPath,
+        meetingId: meeting.id,
+        kind: 'transcript',
+      });
+      setSnapshot(res.snapshot);
+      const warningText = res.warnings && res.warnings.length > 0 ? ` (${res.warnings[0]})` : '';
+      showToast(`สร้างรายงาน PDF บทสนทนาแล้ว${warningText}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenPdf = async (
+    meeting: MeetingItem,
+    mode: 'open' | 'reveal',
+    kind: 'report' | 'transcript' = 'report'
+  ) => {
     if (!bridge.openPdf) return;
     setErrorMsg(null);
     try {
       await bridge.openPdf({
         projectPath: snapshot?.projectPath,
         meetingId: meeting.id,
+        kind,
         mode,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleSaveSpeakers = async (
+    meetingId: string,
+    speakers: Record<string, string>
+  ): Promise<boolean> => {
+    const ok = await runAction('speakers', () =>
+      bridge.updateMeta({
+        projectPath: snapshot?.projectPath,
+        meetingId,
+        speakers,
+      })
+    );
+    if (ok) {
+      showToast('บันทึกชื่อผู้พูดแล้ว');
+      return true;
+    }
+    return false;
   };
 
   const handlePickLogo = async () => {
@@ -1248,16 +1444,6 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     (effectiveDefaultEngine === 'local_whisper' && !env?.whisperReady) ||
     (effectiveDefaultEngine === 'antigravity_native' && !canAutoDispatchBackground);
 
-  const filteredSegments = useMemo(() => {
-    const segs = selected?.transcriptSegments || [];
-    const q = transcriptQuery.trim().toLowerCase();
-    if (!q) return segs;
-    return segs.filter((s) => {
-      const speaker = (selected?.speakers?.[s.speakerKey] || s.speakerKey).toLowerCase();
-      return s.text.toLowerCase().includes(q) || speaker.includes(q);
-    });
-  }, [selected, transcriptQuery]);
-
   const sessionMap = useMemo(() => {
     const map = new Map<number, NonNullable<MeetingItem['sessions']>[number]>();
     for (const s of selected?.sessions || []) {
@@ -1265,20 +1451,6 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     }
     return map;
   }, [selected?.sessions]);
-
-  const segmentGroups = useMemo(() => {
-    const groups: Array<{ sessionIndex: number; segments: typeof filteredSegments }> = [];
-    for (const seg of filteredSegments) {
-      const sIdx = seg.sessionIndex || 1;
-      const last = groups.at(-1);
-      if (last && last.sessionIndex === sIdx) {
-        last.segments.push(seg);
-      } else {
-        groups.push({ sessionIndex: sIdx, segments: [seg] });
-      }
-    }
-    return groups;
-  }, [filteredSegments]);
 
   const chunkGroups = useMemo(() => {
     const chunks = selected?.chunks || [];
@@ -1312,10 +1484,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
     };
   }, [appendTargetId, selected, snapshot?.meetings]);
 
-  const isMultiRound =
-    (selected?.sessions?.length || 0) > 1 ||
-    chunkGroups.length > 1 ||
-    segmentGroups.length > 1;
+  const isMultiRound = (selected?.sessions?.length || 0) > 1 || chunkGroups.length > 1;
   const hasSystemAudioTrack = Boolean(selected?.chunks?.some((c) => Boolean(c.systemFile)));
 
   const handleJumpToTimestamp = useCallback(
@@ -1357,7 +1526,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
 
   if (loading && !snapshot) {
     return (
-      <div className="ms-shell">
+      <div className={`ms-shell${isMacosStandalone ? ' is-macos-standalone' : ''}`}>
         <header className="ms-header">
           <div className="ms-header-left">
             <span className="ms-header-brand">
@@ -1455,7 +1624,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
   };
 
   return (
-    <div className="ms-shell">
+    <div className={`ms-shell${isMacosStandalone ? ' is-macos-standalone' : ''}`}>
       {/* Ultra-quiet 42px Header */}
       <header className="ms-header">
         <div className="ms-header-left">
@@ -1591,6 +1760,34 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                 title={newTitle}
                 source={recSource}
                 startMicMuted={startMicMuted}
+                liveMode={liveMode}
+                liveSpeedPreset={liveSpeedPreset}
+                liveModeHint={(() => {
+                  const pMap = {
+                    fast: { fast: 30, native: 60, every: 2 },
+                    balanced: { fast: 60, native: 120, every: 2 },
+                    saver: { fast: 60, native: 180, every: 3 },
+                    custom: {
+                      fast: snapshot.config.liveChunkSecondsFast ?? 30,
+                      native: snapshot.config.liveChunkSecondsNative ?? 60,
+                      every: snapshot.config.liveSummaryEveryChunks ?? 2,
+                    },
+                  };
+                  const spec = pMap[liveSpeedPreset] || pMap.fast;
+                  return selectedEngine === 'local_whisper'
+                    ? `ถอดเสียงสดด้วย Whisper ทุก ${spec.fast} วิ · สรุปรอบแรกทันทีและอัปเดตทุก ${spec.every} ช่วง`
+                    : selectedEngine === 'gemini_api'
+                      ? `ถอดเสียงและสรุปสดด้วย Gemini Flash ทุก ${spec.fast} วิ (รอบแรกทันที)`
+                      : `ถอดเสียงและสรุปสดด้วย Antigravity Native (agy) ทุก ${spec.native} วิ`;
+                })()}
+                livePipeline={snapshot.livePipeline ?? null}
+                activeMeeting={
+                  isRecording
+                    ? snapshot.selectedMeeting?.id === snapshot.recording.meetingId
+                      ? snapshot.selectedMeeting
+                      : snapshot.meetings.find((m) => m.id === snapshot.recording.meetingId) || null
+                    : null
+                }
                 template={recTemplate}
                 language={recLanguage}
                 groupId={recGroupId}
@@ -1605,6 +1802,10 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                 }}
                 onSourceChange={setRecSource}
                 onStartMicMutedChange={setStartMicMuted}
+                onLiveModeChange={setLiveMode}
+                onLiveSpeedPresetChange={setLiveSpeedPreset}
+                onSetLiveProcessing={(action) => void handleSetLiveProcessing(action)}
+                onSetupAgy={(action) => void handleSetupAgy(action)}
                 onToggleMicMuted={(muted) =>
                   void runRecordingControl(
                     { micMuted: muted, ...(muted ? { micLevel: 0, micDb: -90 } : {}) },
@@ -1772,6 +1973,7 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
                     templates={snapshot?.templates || []}
                     transcriptionJob={snapshot?.transcriptionJob}
                     bgAgentJob={effectiveBgAgentJob}
+                    livePipeline={snapshot?.livePipeline ?? null}
                     canAutoDispatchBackground={canAutoDispatchBackground}
                     agyCliReady={agyCliReady}
                     agySetupPending={awaitingAgySetup}
@@ -1839,104 +2041,27 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
 
                 {/* TAB 2: TRANSCRIPT & SPEAKERS */}
                 {detailTab === 'transcript' && (
-                  <>
-                    <div className="ms-speaker-inline">
-                      {Object.entries(speakerDraft).map(([key, val]) => (
-                        <label key={key} className="ms-speaker-pair">
-                          <span>{key}:</span>
-                          <input
-                            value={val}
-                            onChange={(e) =>
-                              setSpeakerDraft((prev) => ({ ...prev, [key]: e.target.value }))
-                            }
-                          />
-                        </label>
-                      ))}
-                      <button
-                        type="button"
-                        className="ms-btn sm"
-                        disabled={Boolean(busyAction)}
-                        onClick={() =>
-                          runAction('speakers', () =>
-                            bridge.updateMeta({
-                              projectPath: snapshot?.projectPath,
-                              meetingId: selected.id,
-                              speakers: speakerDraft,
-                            })
-                          ).then((ok) => {
-                            if (ok) showToast('บันทึกชื่อผู้พูดแล้ว');
-                          })
-                        }
-                      >
-                        บันทึก
-                      </button>
-
-                      <div className="ms-search-box" style={{ maxWidth: 200, marginLeft: 'auto' }}>
-                        <span className="ms-search-icon">
-                          <SearchIcon size={12} />
-                        </span>
-                        <input
-                          className="ms-search-input"
-                          value={transcriptQuery}
-                          onChange={(e) => setTranscriptQuery(e.target.value)}
-                          placeholder="ค้นหาคำพูด..."
-                        />
-                      </div>
-                    </div>
-
-                    {filteredSegments.length > 0 ? (
-                      <div className="ms-dialogue">
-                        {segmentGroups.map((group) => {
-                          const sess = sessionMap.get(group.sessionIndex);
-                          return (
-                            <div key={`tx-round-${group.sessionIndex}`} className="ms-round-group">
-                              {isMultiRound && (
-                                <div className="ms-round-divider">
-                                  <span className="ms-round-divider-title">รอบที่ {group.sessionIndex}</span>
-                                  {sess?.recordedAt && <span>{formatDateTime(sess.recordedAt)}</span>}
-                                  {sess?.source && (
-                                    <>
-                                      <span>·</span>
-                                      <span>{formatSourceLabel(sess.source)}</span>
-                                    </>
-                                  )}
-                                  {sess && sess.durationSec > 0 && (
-                                    <>
-                                      <span>·</span>
-                                      <span className="ms-ts">{formatTime(sess.durationSec)}</span>
-                                    </>
-                                  )}
-                                </div>
-                              )}
-                              {group.segments.map((seg, idx) => (
-                                <div
-                                  key={`${group.sessionIndex}-${seg.startSec}-${idx}`}
-                                  data-segment-sec={seg.startSec}
-                                  className={`ms-utterance ${
-                                    highlightedSegmentSec === seg.startSec ? 'highlighted' : ''
-                                  }`}
-                                >
-                                  <span className="ms-ts">{formatTime(seg.startSec)}</span>
-                                  <div>
-                                    <div className="ms-utterance-who">
-                                      {selected.speakers?.[seg.speakerKey] || seg.speakerKey}
-                                    </div>
-                                    <div className="ms-utterance-text">{seg.text}</div>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : selected.transcriptMarkdown ? (
-                      <div className="ms-editorial">
-                        <MarkdownView content={selected.transcriptMarkdown} />
-                      </div>
-                    ) : (
-                      <div className="ms-quiet-empty">ยังไม่มีบทสนทนา — กดถอดเสียงในแท็บสรุปประชุมก่อน</div>
-                    )}
-                  </>
+                  <TranscriptView
+                    meeting={selected}
+                    busyAction={busyAction}
+                    highlightedSegmentSec={highlightedSegmentSec}
+                    transcriptQuery={transcriptQuery}
+                    onTranscriptQueryChange={setTranscriptQuery}
+                    onSaveSpeakers={(speakers) => handleSaveSpeakers(selected.id, speakers)}
+                    onCopyText={handleCopyText}
+                    onExportTranscriptPdf={
+                      bridge.exportPdf ? (m) => void handleExportTranscriptPdf(m) : undefined
+                    }
+                    onOpenTranscriptPdf={
+                      bridge.openPdf
+                        ? (m, mode) => void handleOpenPdf(m, mode, 'transcript')
+                        : undefined
+                    }
+                    platform={env?.platform || 'darwin'}
+                    formatTime={formatTime}
+                    formatDateTime={formatDateTime}
+                    formatSourceLabel={formatSourceLabel}
+                  />
                 )}
 
                 {/* TAB 3: BOOKMARKS / NOTES */}
@@ -2260,23 +2385,45 @@ export default function App({ initialSnapshot = null, injectedBridge = null }: M
           detectedAgyCli={snapshot?.config.detectedAgyCli || snapshot?.environment.agyCliPath}
           pdfEngineName={snapshot?.config.pdfEngineName}
           detectedPdfBrowser={snapshot?.config.detectedPdfBrowser}
+          keychainManaged={Boolean(snapshot?.runtime?.keychainManaged)}
+          whisperDownload={snapshot?.runtime?.whisperDownload || null}
           busy={Boolean(busyAction)}
           onChange={setCfgDraft}
           onPermissions={(action) => void runAction('perm', () => bridge.permissions(action))}
           onSetupAgy={(action) => void handleSetupAgy(action)}
+          onDownloadWhisperModel={
+            bridge.downloadWhisperModel
+              ? (action) =>
+                  void runAction('whisper-dl', () =>
+                    bridge.downloadWhisperModel!({
+                      action,
+                      projectPath: snapshot?.projectPath,
+                      meetingId: selected?.id,
+                    })
+                  )
+              : undefined
+          }
           onPickLogo={() => void handlePickLogo()}
-          onSave={() =>
-            void runAction('settings', () => bridge.updateConfig({ ...cfgDraft })).then((ok) => {
+          onSave={() => {
+            const isKeychain = Boolean(snapshot?.runtime?.keychainManaged);
+            const rawKey = cfgDraft.geminiApiKey;
+            const nextPatch = { ...cfgDraft };
+            if (isKeychain && typeof rawKey === 'string' && !rawKey.includes('••••')) {
+              postNativeDesktopMessage({ type: 'save_gemini_key', apiKey: rawKey.trim() });
+              nextPatch.geminiApiKey = '••••';
+            }
+            void runAction('settings', () => bridge.updateConfig(nextPatch)).then((ok) => {
               if (ok) {
                 setSelectedEngine(ok.config.defaultEngine);
                 setRecSource(ok.config.defaultSource);
                 setRecTemplate(ok.config.defaultTemplate);
                 setRecLanguage(ok.config.defaultLanguage);
+                if (ok.config.liveSpeedPreset) setLiveSpeedPreset(ok.config.liveSpeedPreset);
                 setShowSettings(false);
                 showToast('บันทึกการตั้งค่าแล้ว');
               }
-            })
-          }
+            });
+          }}
           onCancel={() => setShowSettings(false)}
         />
       )}

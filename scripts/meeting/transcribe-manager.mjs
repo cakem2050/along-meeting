@@ -95,7 +95,7 @@ function parseTimestampToSec(ts) {
   return Number(clean) || 0;
 }
 
-function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix, signal, onSpawn }) {
+export function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix, signal, onSpawn }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new TranscriptionCancelledError());
@@ -182,7 +182,7 @@ function runWhisperCli({ whisperBin, modelPath, wavPath, language, outPrefix, si
   });
 }
 
-async function transcribeChunkWithGemini({
+export async function transcribeChunkWithGemini({
   apiKey,
   model,
   filePath,
@@ -277,12 +277,420 @@ async function transcribeChunkWithGemini({
     }));
 }
 
+export async function summarizeDeltaWithGemini({
+  apiKey,
+  model = 'gemini-2.5-flash',
+  meeting,
+  templateId,
+  deltaSegments = [],
+  recentContextSegments = [],
+  existingSummaryMarkdown = '',
+  fullTranscriptMarkdown = '',
+  stage = 'live_draft',
+  signal,
+  fetchImpl = fetch,
+}) {
+  if (signal?.aborted) {
+    throw new TranscriptionCancelledError();
+  }
+  const tpl = MEETING_TEMPLATES.find((t) => t.id === (templateId || meeting?.template)) || MEETING_TEMPLATES[0];
+  const speakers = meeting?.speakers || {};
+  const deltaLines = (Array.isArray(deltaSegments) ? deltaSegments : [])
+    .map((s) => {
+      const label = speakers[s.speakerKey] || s.speakerKey || 'Speaker';
+      return `- [${formatTimestamp(s.startSec || 0)} – ${formatTimestamp(s.endSec || s.startSec || 0)}] ${label}: ${String(s.text || '').trim()}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+  const recentLines = (Array.isArray(recentContextSegments) ? recentContextSegments : [])
+    .slice(-3)
+    .map((s) => {
+      const label = speakers[s.speakerKey] || s.speakerKey || 'Speaker';
+      return `- [${formatTimestamp(s.startSec || 0)}] ${label}: ${String(s.text || '').trim()}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  const bookmarksBlock =
+    Array.isArray(meeting?.bookmarks) && meeting.bookmarks.length > 0
+      ? meeting.bookmarks
+          .map((b) =>
+            b.sessionIndex
+              ? `- [รอบ ${b.sessionIndex} · ${b.timestamp}] (${b.tag}) ${b.text}`
+              : `- [${b.timestamp}] (${b.tag}) ${b.text}`
+          )
+          .join('\n')
+      : '(ไม่มี Bookmark)';
+
+  const isFinal = stage === 'final';
+  const prompt = isFinal
+    ? [
+        `คุณเป็นผู้ช่วยสรุปรายงานการประชุมภาษาไทย (คงศัพท์เทคนิคอังกฤษ) ตาม Template "${tpl.id}" (${tpl.description})`,
+        `ชื่อการประชุม: ${meeting?.title || 'Untitled Meeting'}`,
+        'เรียบเรียงสรุปการประชุมฉบับสมบูรณ์ (Final MOM) จากบทสนทนาทั้งหมดด้านล่าง ให้กระชับ ชัดเจน ไม่เดาเจ้าของงาน/กำหนดส่งที่ไม่ได้พูด (ใส่ TBD หากไม่ระบุ)',
+        '',
+        '### Bookmarks ที่จดระหว่างประชุม:',
+        bookmarksBlock,
+        '',
+        '### บทสนทนาทั้งหมด (transcript.md):',
+        fullTranscriptMarkdown || deltaLines || '(ไม่มีข้อความ)',
+        '',
+        'Return ONLY valid JSON matching this schema (no markdown fences):',
+        '{"markdown":"# สรุปการประชุม: ...","decisions":["..."],"actionItems":[{"title":"...","owner":"TBD","dueDate":"TBD","priority":"P2","timestamp":"MM:SS"}]}',
+      ].join('\n')
+    : [
+        `คุณเป็นผู้ช่วยสรุปประชุมสดแบบ Incremental (Live Draft) ภาษาไทย (คงศัพท์เทคนิคอังกฤษ) ตามโครงสร้าง Template "${tpl.id}" (${tpl.description})`,
+        `ชื่อการประชุม: ${meeting?.title || 'Untitled Meeting'}`,
+        'ผสาน (Delta Merge) เฉพาะประเด็นใหม่ มติใหม่ Action Items ใหม่ หรือแก้ไขมติเดิมหากที่ประชุมเปลี่ยนใจ โดยคงรายละเอียดเดิมที่ยังถูกต้องไว้ครบถ้วน ห้ามแต่งเติมสิ่งที่ไม่ได้พูด',
+        '',
+        '### สรุปฉบับร่างล่าสุดก่อนหน้า:',
+        existingSummaryMarkdown && existingSummaryMarkdown.trim()
+          ? existingSummaryMarkdown.trim()
+          : '(ยังไม่มีสรุปก่อนหน้า — สร้างโครงสรุปตาม Template นี้เลย)',
+        '',
+        '### Bookmarks ล่าสุดที่จดระหว่างประชุม:',
+        bookmarksBlock,
+        ...(recentLines
+          ? ['', '### บริบท 3 ประโยคท้ายจากช่วงก่อนหน้า (ใช้ต่อประโยคที่อาจโดนตัดกลางคัน):', recentLines]
+          : []),
+        '',
+        '### บทสนทนาใหม่ที่เพิ่งเพิ่มเข้ามา:',
+        deltaLines || '(ไม่มีข้อความใหม่)',
+        '',
+        'Return ONLY valid JSON matching this schema (no markdown fences):',
+        '{"markdown":"# สรุปการประชุม: ...","decisions":["..."],"actionItems":[{"title":"...","owner":"TBD","dueDate":"TBD","priority":"P2","timestamp":"MM:SS"}]}',
+      ].join('\n');
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+  } catch (err) {
+    if (signal?.aborted || isCancelledError(err)) {
+      throw new TranscriptionCancelledError();
+    }
+    throw err;
+  }
+
+  if (signal?.aborted) {
+    throw new TranscriptionCancelledError();
+  }
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`Gemini Summary API error (${res.status}): ${errBody.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  const parsed = JSON.parse(cleaned);
+  const markdown = String(parsed?.markdown || '').trim();
+  if (!markdown) {
+    throw new Error('Gemini Summary API returned empty markdown');
+  }
+  return {
+    markdown,
+    decisions: Array.isArray(parsed?.decisions)
+      ? parsed.decisions.map((d) => String(d || '').trim()).filter(Boolean)
+      : [],
+    actionItems: Array.isArray(parsed?.actionItems)
+      ? parsed.actionItems
+          .filter((a) => a && String(a.title || '').trim())
+          .map((a) => ({
+            title: String(a.title).trim(),
+            owner: String(a.owner || 'TBD').trim() || 'TBD',
+            dueDate: String(a.dueDate || 'TBD').trim() || 'TBD',
+            priority: String(a.priority || 'P2').trim() || 'P2',
+            ...(a.timestamp ? { timestamp: String(a.timestamp).trim() } : {}),
+          }))
+      : [],
+  };
+}
+
+function formatChunkTimeWindow(entry) {
+  const start = Number(entry?.startSec);
+  const end = Number(entry?.endSec);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return '';
+  return `, ช่วงเวลา ${formatTimestamp(start)}–${formatTimestamp(end)}`;
+}
+
+const MAX_INLINE_SUMMARY_CHARS = 12_000;
+
+function formatRecentTranscriptContext(meeting, excludeSegments = [], maxLines = 3) {
+  const segs = Array.isArray(meeting?.transcriptSegments) ? meeting.transcriptSegments : [];
+  if (segs.length === 0) return '';
+  const excludeKeys = new Set(
+    (Array.isArray(excludeSegments) ? excludeSegments : []).map(
+      (s) => `${Number(s?.startSec) || 0}|${String(s?.text || '').trim()}`
+    )
+  );
+  const filtered =
+    excludeKeys.size > 0
+      ? segs.filter((s) => !excludeKeys.has(`${Number(s?.startSec) || 0}|${String(s?.text || '').trim()}`))
+      : segs;
+  const slice = filtered.slice(-maxLines);
+  if (slice.length === 0) return '';
+  const speakers = meeting?.speakers || {};
+  return slice
+    .map((s) => {
+      const label = speakers[s.speakerKey] || s.speakerKey || 'Speaker';
+      return `- [${formatTimestamp(s.startSec || 0)}] ${label}: ${String(s.text || '').trim()}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function getInlineSummaryText(meeting) {
+  const raw = String(meeting?.summaryMarkdown || '').trim();
+  if (!raw) return { text: '', truncated: false };
+  if (raw.length <= MAX_INLINE_SUMMARY_CHARS) {
+    return { text: raw, truncated: false };
+  }
+  return {
+    text: raw.slice(0, MAX_INLINE_SUMMARY_CHARS),
+    truncated: true,
+  };
+}
+
+export function buildAgentLiveAudioDeltaPrompt({
+  meeting,
+  entries = [],
+  templateId,
+  append = false,
+  completedChunkIndices = [],
+  excludeMic = false,
+}) {
+  const tpl = MEETING_TEMPLATES.find((t) => t.id === (templateId || meeting.template)) || MEETING_TEMPLATES[0];
+  const projectPath = meeting.meetingDir ? path.resolve(meeting.meetingDir, '..', '..', '..') : '';
+  const projectArg = projectPath ? `projectPath: \`${projectPath}\`, ` : '';
+  const summaryFilePath =
+    meeting.summaryPath ||
+    (meeting.meetingDir ? path.join(meeting.meetingDir, 'summary.md') : `docs/meetings/${meeting.id}/summary.md`);
+  const primarySessionIndex = entries[0]?.sessionIndex || 1;
+  const speakerEntries = Object.entries(meeting.speakers || {})
+    .map(([k, v]) => `- \`${k}\` = ${v}`)
+    .join('\n');
+  const bookmarksBlock =
+    Array.isArray(meeting.bookmarks) && meeting.bookmarks.length > 0
+      ? meeting.bookmarks
+          .map((b) =>
+            b.sessionIndex
+              ? `- [รอบ ${b.sessionIndex} · ${b.timestamp}] (${b.tag}) ${b.text}`
+              : `- [${b.timestamp}] (${b.tag}) ${b.text}`
+          )
+          .join('\n')
+      : '(ไม่มี Bookmark)';
+  const recentContext = formatRecentTranscriptContext(meeting, [], 3);
+  const inlineSummary = getInlineSummaryText(meeting);
+  const hasInlineSummary = Boolean(inlineSummary.text);
+
+  const saveTxArgs = [
+    `${projectArg}meetingId: \`${meeting.id}\``,
+    'engine: `antigravity_native`',
+    `append: \`${append ? 'true' : 'false'}\``,
+    ...(append ? ['preserveExisting: `true`'] : []),
+    `sessionIndex: \`${primarySessionIndex}\``,
+    `chunkIndices: \`${JSON.stringify(completedChunkIndices)}\``,
+  ].join(', ');
+
+  return [
+    `โหมดสรุปสดระหว่างอัด (Live Incremental — Fast) สำหรับการประชุม "${meeting.title}"`,
+    '',
+    `- **Project Path:** \`${projectPath}\``,
+    `- **Meeting ID:** \`${meeting.id}\``,
+    `- **Template:** \`${tpl.id}\` — ${tpl.label}`,
+    `- **Language Hint:** \`${meeting.language || 'th'}\``,
+    '',
+    '### ไฟล์เสียงช่วงใหม่ที่ต้องอ่านด้วย `read_file` ตามลำดับ:',
+    ...(excludeMic ? ['- **หมายเหตุ:** โหมดไม่รวมเสียงไมค์ — ใช้เฉพาะไฟล์เสียงระบบ (System Audio)'] : []),
+    ...(entries.length > 0
+      ? entries.map((c, idx) => {
+          const timeLabel = formatChunkTimeWindow(c);
+          return `${idx + 1}. \`${c.path}\` (รอบที่ ${c.sessionIndex}, chunk #${c.chunkIndex}${timeLabel})`;
+        })
+      : ['(ไม่พบไฟล์เสียง)']),
+    ...(recentContext
+      ? [
+          '',
+          '### บริบท 3 ประโยคท้ายจากช่วงก่อนหน้า (ใช้ต่อประโยคที่อาจโดนตัดกลางคัน — ไม่ต้องบันทึกซ้ำ):',
+          recentContext,
+        ]
+      : []),
+    '',
+    '### Speaker Mapping (ใช้ชื่อผู้พูดให้ต่อเนื่องกับรอบก่อนหน้า):',
+    speakerEntries || '- Me = Me (Mic)\n- Participant = Participant(s)',
+    '',
+    '### Bookmarks สดที่จดระหว่างประชุม:',
+    bookmarksBlock,
+    ...(hasInlineSummary
+      ? [
+          '',
+          `### สรุปฉบับร่างล่าสุดก่อนหน้า (แนบมาให้แล้ว — ไม่ต้องเสียเวลาเรียก \`read_file\` อ่าน \`${summaryFilePath}\`${inlineSummary.truncated ? ' ยกเว้นต้องการดูส่วนท้ายที่ถูกตัด' : ''}):`,
+          '```markdown',
+          inlineSummary.text,
+          '```',
+        ]
+      : []),
+    '',
+    '### สิ่งที่ต้องทำ (ทำเร็วที่สุดใน 2 tool calls เพราะยังอัดเสียงอยู่):',
+    `1. ใช้ \`read_file\` ฟังเฉพาะไฟล์เสียงช่วงใหม่ด้านบน แล้วบันทึกต่อท้ายบทสนทนาด้วย MCP tool \`meeting_save_transcript\` (${saveTxArgs})`,
+    hasInlineSummary
+      ? `2. ผสาน (Delta Merge) เฉพาะประเด็นใหม่ มติใหม่ Action Items ใหม่ หรือปรับแก้หากที่ประชุมเปลี่ยนใจลงในสรุปฉบับร่างด้านบน (คงข้อมูลเดิมที่ยังถูกต้องไว้ ห้ามอ่านไฟล์เสียงเก่าหรือ summary.md ซ้ำ) แล้วบันทึกผ่าน MCP tool \`meeting_save_summary\` (${projectArg}meetingId: \`${meeting.id}\`, template: \`${tpl.id}\`, stage: \`live_draft\`, พร้อม \`actionItems\` และ \`decisions\`) — **หากช่วงใหม่มีเพียงคำทักทาย/คำตอบรับสั้นๆ ไม่มีประเด็นหรือมติใหม่ สามารถข้ามการเรียก \`meeting_save_summary\` ในรอบนี้ได้เลย**`
+      : `2. สร้างสรุปฉบับร่าง (Live Draft) ตามโครงสร้าง Template \`${tpl.id}\` (ภาษาไทย คงศัพท์เทคนิคอังกฤษ) และบันทึกผ่าน MCP tool \`meeting_save_summary\` (${projectArg}meetingId: \`${meeting.id}\`, template: \`${tpl.id}\`, stage: \`live_draft\`, พร้อม \`actionItems\` และ \`decisions\`)`,
+  ].join('\n');
+}
+
+export function buildAgentLiveTextDeltaPrompt({
+  meeting,
+  deltaSegments = [],
+  recentContextSegments = [],
+  templateId,
+}) {
+  const tpl = MEETING_TEMPLATES.find((t) => t.id === (templateId || meeting.template)) || MEETING_TEMPLATES[0];
+  const projectPath = meeting.meetingDir ? path.resolve(meeting.meetingDir, '..', '..', '..') : '';
+  const projectArg = projectPath ? `projectPath: \`${projectPath}\`, ` : '';
+  const summaryFilePath =
+    meeting.summaryPath ||
+    (meeting.meetingDir ? path.join(meeting.meetingDir, 'summary.md') : `docs/meetings/${meeting.id}/summary.md`);
+  const speakers = meeting.speakers || {};
+  const deltaLines = (Array.isArray(deltaSegments) ? deltaSegments : [])
+    .map((s) => {
+      const label = speakers[s.speakerKey] || s.speakerKey || 'Speaker';
+      return `- **[${formatTimestamp(s.startSec || 0)} – ${formatTimestamp(s.endSec || s.startSec || 0)}] ${label}:** ${String(s.text || '').trim()}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+  const recentLines =
+    Array.isArray(recentContextSegments) && recentContextSegments.length > 0
+      ? recentContextSegments
+          .slice(-3)
+          .map((s) => {
+            const label = speakers[s.speakerKey] || s.speakerKey || 'Speaker';
+            return `- [${formatTimestamp(s.startSec || 0)}] ${label}: ${String(s.text || '').trim()}`;
+          })
+          .filter(Boolean)
+          .join('\n')
+      : formatRecentTranscriptContext(meeting, deltaSegments, 3);
+  const bookmarksBlock =
+    Array.isArray(meeting.bookmarks) && meeting.bookmarks.length > 0
+      ? meeting.bookmarks
+          .map((b) =>
+            b.sessionIndex
+              ? `- [รอบ ${b.sessionIndex} · ${b.timestamp}] (${b.tag}) ${b.text}`
+              : `- [${b.timestamp}] (${b.tag}) ${b.text}`
+          )
+          .join('\n')
+      : '(ไม่มี Bookmark)';
+  const inlineSummary = getInlineSummaryText(meeting);
+  const hasInlineSummary = Boolean(inlineSummary.text);
+
+  return [
+    `อัปเดตสรุปสดระหว่างอัด (Live Incremental Delta — Text Only, 1 Tool Call) สำหรับการประชุม "${meeting.title}"`,
+    '',
+    `- **Project Path:** \`${projectPath}\``,
+    `- **Meeting ID:** \`${meeting.id}\``,
+    `- **Template:** \`${tpl.id}\` — ${tpl.label}`,
+    '',
+    '### Bookmarks สดที่จดระหว่างประชุม:',
+    bookmarksBlock,
+    ...(hasInlineSummary
+      ? [
+          '',
+          `### สรุปฉบับร่างล่าสุดก่อนหน้า (แนบมาให้แล้ว — ไม่ต้องเรียก \`read_file\` อ่าน \`${summaryFilePath}\`):`,
+          '```markdown',
+          inlineSummary.text,
+          '```',
+        ]
+      : []),
+    ...(recentLines
+      ? ['', '### บริบท 3 ประโยคท้ายจากช่วงก่อนหน้า (ใช้ต่อประโยคที่อาจโดนตัดกลางคัน):', recentLines]
+      : []),
+    '',
+    '### บทสนทนาช่วงใหม่ที่เพิ่งถอดเสียงได้ (ไม่ต้องอ่านไฟล์เสียง):',
+    deltaLines || '(ไม่มีบทสนทนาใหม่)',
+    '',
+    '### สิ่งที่ต้องทำ (เรียก MCP tool เดียวจบ):',
+    hasInlineSummary
+      ? `1. ผสาน (Delta Merge) เฉพาะประเด็นใหม่ มติใหม่ Action Items ใหม่ และ Bookmarks ลงในสรุปฉบับร่างด้านบนตามโครงสร้าง Template \`${tpl.id}\` โดยคงข้อมูลเดิมที่ยังถูกต้องไว้ แล้วบันทึกทันทีด้วย MCP tool \`meeting_save_summary\` (${projectArg}meetingId: \`${meeting.id}\`, template: \`${tpl.id}\`, stage: \`live_draft\`, พร้อม \`actionItems\` และ \`decisions\`)`
+      : `1. สร้างสรุปฉบับร่าง (Live Draft) ตามโครงสร้าง Template \`${tpl.id}\` จากบทสนทนาช่วงใหม่ด้านบน (ภาษาไทย คงศัพท์เทคนิคอังกฤษ) แล้วบันทึกทันทีด้วย MCP tool \`meeting_save_summary\` (${projectArg}meetingId: \`${meeting.id}\`, template: \`${tpl.id}\`, stage: \`live_draft\`, พร้อม \`actionItems\` และ \`decisions\`)`,
+  ].join('\n');
+}
+
+export function buildAgentBatchTranscriptPrompt({
+  meeting,
+  entries = [],
+  batchIndex = 1,
+  totalBatches = 1,
+  append = false,
+  preserveExisting = false,
+  completedChunkIndices = [],
+  excludeMic = false,
+  customInstructions = '',
+}) {
+  const projectPath = meeting.meetingDir ? path.resolve(meeting.meetingDir, '..', '..', '..') : '';
+  const projectArg = projectPath ? `projectPath: \`${projectPath}\`, ` : '';
+  const primarySessionIndex = entries[0]?.sessionIndex || 1;
+  const speakerEntries = Object.entries(meeting.speakers || {})
+    .map(([k, v]) => `- \`${k}\` = ${v}`)
+    .join('\n');
+
+  const saveArgs = [
+    `${projectArg}meetingId: \`${meeting.id}\``,
+    'engine: `antigravity_native`',
+    `append: \`${append ? 'true' : 'false'}\``,
+    ...(append && preserveExisting ? ['preserveExisting: `true`'] : []),
+    `sessionIndex: \`${primarySessionIndex}\``,
+    `chunkIndices: \`${JSON.stringify(completedChunkIndices)}\``,
+  ].join(', ');
+
+  return [
+    `ถอดเสียงประชุม "${meeting.title}" เฉพาะรอบที่ ${batchIndex}/${totalBatches} (โหมด Antigravity Native — แบ่งชุดไฟล์เสียงอัตโนมัติ)`,
+    '',
+    `- **Project Path:** \`${projectPath}\``,
+    `- **Meeting ID:** \`${meeting.id}\``,
+    `- **Language Hint:** \`${meeting.language || 'th'}\``,
+    `- **Batch:** ${batchIndex}/${totalBatches} (อย่าเพิ่งสรุปประชุมในรอบนี้ — ให้ถอดเสียงและบันทึก Transcript เท่านั้น)`,
+    '',
+    '### ไฟล์เสียงเฉพาะรอบนี้ที่ต้องอ่านด้วย `read_file` ตามลำดับ:',
+    ...(excludeMic ? ['- **หมายเหตุ:** โหมดไม่รวมเสียงไมค์ — ใช้เฉพาะไฟล์เสียงระบบ (System Audio) เท่านั้น'] : []),
+    ...(entries.length > 0
+      ? entries.map((c, idx) => {
+          const partLabel = c.partCount > 1 ? `, ส่วนที่ ${c.partIndex}/${c.partCount}` : '';
+          const timeLabel = formatChunkTimeWindow(c);
+          return `${idx + 1}. \`${c.path}\` (รอบที่ ${c.sessionIndex}, chunk #${c.chunkIndex}${partLabel}${timeLabel})`;
+        })
+      : ['(ไม่พบไฟล์เสียง)']),
+    '',
+    '### Speaker Mapping:',
+    speakerEntries || '- Me = Me (Mic)\n- Participant = Participant(s)',
+    customInstructions ? `\n### คำสั่งเพิ่มเติม:\n${customInstructions}` : '',
+    '',
+    '### สิ่งที่ต้องทำ (รอบนี้ทำเฉพาะข้อ 1–2 เท่านั้น):',
+    '1. ใช้ `read_file` ฟังเฉพาะไฟล์เสียงในรายการด้านบนทีละไฟล์ตามลำดับ ถอดความพูดเป็นภาษาไทยที่แม่นยำ (คงศัพท์เทคนิคภาษาอังกฤษ) พร้อมระบุ `startSec`/`endSec` (หน่วยวินาทีจากต้นรอบประชุม ตามช่วงเวลาของแต่ละไฟล์) และ `speakerKey` / `sessionIndex` / `chunkIndex` ให้ครบถ้วน',
+    `2. บันทึกผลถอดเสียงของรอบนี้ด้วย MCP tool \`meeting_save_transcript\` (${saveArgs})`,
+    '3. **ห้ามเรียก `meeting_save_summary` ในรอบนี้** — ระบบจะรันรอบถัดไปและสรุปรวมจาก `transcript.md` ให้อัตโนมัติหลังถอดเสียงครบทุกชุด',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+}
+
 export function buildAgentSummaryPrompt({
   meeting,
   templateId,
   mode = 'from_transcript',
   customInstructions = '',
   targetChunks = null,
+  overrideEntries = null,
   incremental = false,
   excludeMic = false,
 }) {
@@ -296,21 +704,34 @@ export function buildAgentSummaryPrompt({
     meeting.summaryPath ||
     (meeting.meetingDir ? path.join(meeting.meetingDir, 'summary.md') : `${relDir}/summary.md`);
   const chunksToUse = Array.isArray(targetChunks) && targetChunks.length > 0 ? targetChunks : (meeting.chunks || []);
-  const chunkFiles = chunksToUse
-    .map((c) => ({
-      chunkIndex: c.chunkIndex,
-      sessionIndex: c.sessionIndex || 1,
-      file: excludeMic
-        ? c.systemFile || c.importFile || (!c.micFile ? c.mixFile : null)
-        : c.mixFile || c.importFile || c.micFile || c.systemFile,
-    }))
-    .filter((entry) => Boolean(entry.file))
-    .map((entry) => ({
-      ...entry,
-      path: meeting.audioDir
-        ? path.join(meeting.audioDir, entry.file)
-        : `${relDir}/audio/${entry.file}`,
-    }));
+  const chunkFiles =
+    Array.isArray(overrideEntries) && overrideEntries.length > 0
+      ? overrideEntries.map((entry) => ({
+          chunkIndex: entry.chunkIndex,
+          sessionIndex: entry.sessionIndex || 1,
+          partIndex: entry.partIndex || 1,
+          partCount: entry.partCount || 1,
+          startSec: entry.startSec,
+          endSec: entry.endSec,
+          path: entry.path,
+        }))
+      : chunksToUse
+          .map((c) => ({
+            chunkIndex: c.chunkIndex,
+            sessionIndex: c.sessionIndex || 1,
+            startSec: c.startSec,
+            endSec: c.endSec,
+            file: excludeMic
+              ? c.systemFile || c.importFile || (!c.micFile ? c.mixFile : null)
+              : c.mixFile || c.importFile || c.micFile || c.systemFile,
+          }))
+          .filter((entry) => Boolean(entry.file))
+          .map((entry) => ({
+            ...entry,
+            path: meeting.audioDir
+              ? path.join(meeting.audioDir, entry.file)
+              : `${relDir}/audio/${entry.file}`,
+          }));
 
   const bookmarksBlock =
     Array.isArray(meeting.bookmarks) && meeting.bookmarks.length > 0
@@ -328,7 +749,7 @@ export function buildAgentSummaryPrompt({
     .join('\n');
 
   if (mode === 'antigravity_native') {
-    const chunkIndices = chunkFiles.map((c) => c.chunkIndex);
+    const chunkIndices = [...new Set(chunkFiles.map((c) => c.chunkIndex))];
     const primarySessionIndex = chunkFiles[0]?.sessionIndex || 1;
     const projectArg = projectPath ? `projectPath: \`${projectPath}\`, ` : '';
     const transcriptStep = incremental
@@ -353,7 +774,11 @@ export function buildAgentSummaryPrompt({
         : '### ไฟล์เสียงที่ต้องอ่านด้วย `read_file` ตามลำดับ:',
       ...(excludeMic ? ['- **หมายเหตุ:** โหมดไม่รวมเสียงไมค์ — ใช้เฉพาะไฟล์เสียงระบบ (System Audio) เท่านั้น'] : []),
       ...(chunkFiles.length > 0
-        ? chunkFiles.map((c, idx) => `${idx + 1}. \`${c.path}\` (รอบที่ ${c.sessionIndex}, chunk #${c.chunkIndex})`)
+        ? chunkFiles.map((c, idx) => {
+            const partLabel = c.partCount > 1 ? `, ส่วนที่ ${c.partIndex}/${c.partCount}` : '';
+            const timeLabel = formatChunkTimeWindow(c);
+            return `${idx + 1}. \`${c.path}\` (รอบที่ ${c.sessionIndex}, chunk #${c.chunkIndex}${partLabel}${timeLabel})`;
+          })
         : ['(ไม่พบไฟล์เสียง)']),
       '',
       '### Speaker Mapping:',
@@ -531,7 +956,17 @@ export class TranscribeManager {
         updatedAt: new Date().toISOString(),
       };
       this.jobs.set(meetingId, job);
-      return { job, meeting };
+      return {
+        job,
+        meeting,
+        nativeMeta: {
+          templateId: template || meeting.template,
+          incremental,
+          excludeMic,
+          targetChunkIndices: targetChunks.map((c) => c.chunkIndex),
+          customInstructions: '',
+        },
+      };
     }
 
     const existing = this.jobs.get(meetingId);

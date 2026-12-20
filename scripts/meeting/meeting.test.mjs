@@ -54,11 +54,18 @@ import {
   buildAgySetupCommand,
   isAuthRequiredError,
   isMcpPermissionError,
+  isMediaBudgetError,
   isUnsupportedSettingsFlagError,
   launchAgySetupTerminal,
   parseAgyStreamLine,
   resolveAgyCliModelArg,
 } from './agy-cli-runner.mjs';
+import {
+  packAudioBatches,
+  parseWavHeader,
+  planNativeAgyExecution,
+  slicePcmWavFile,
+} from './native-audio-planner.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -2142,6 +2149,394 @@ test('agy-cli-runner passes session-scoped --settings for along-meeting MCP tool
     assert.doesNotMatch(retryLines[1], /--settings/);
     svc.agyRunner.cancelJob(session.id);
     svc.bgJobs.delete(session.id);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('isMediaBudgetError, part step labels, and saveTranscript multi-batch preservation work safely', () => {
+  assert.equal(
+    isMediaBudgetError(
+      'error: agent executor error: generating and executing: resolving message[24] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+    ),
+    true
+  );
+  assert.equal(isMediaBudgetError('network timeout'), false);
+
+  const partEv = parseAgyStreamLine(
+    JSON.stringify({
+      type: 'tool_use',
+      name: 'read_file',
+      input: { Path: '/tmp/docs/meetings/m1/audio/.native-prep/run-1/chunk-001-part-003.m4a' },
+    })
+  );
+  assert.equal(partEv.kind, 'progress');
+  assert.match(partEv.message, /Chunk #1 \(ส่วนที่ 3\)/);
+
+  const projectDir = makeTempDir('meeting-batch-tx-');
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Long Multi-Batch Session',
+      template: 'general_mom',
+    });
+    updateMeetingMeta(projectDir, session.id, {
+      chunks: [
+        { chunkIndex: 1, sessionIndex: 1, startSec: 0, endSec: 300, durationSec: 300, mixFile: 'chunk-001-mix.m4a' },
+        { chunkIndex: 2, sessionIndex: 1, startSec: 300, endSec: 600, durationSec: 300, mixFile: 'chunk-002-mix.m4a' },
+        { chunkIndex: 3, sessionIndex: 1, startSec: 600, endSec: 900, durationSec: 300, mixFile: 'chunk-003-mix.m4a' },
+        { chunkIndex: 4, sessionIndex: 1, startSec: 900, endSec: 1200, durationSec: 300, mixFile: 'chunk-004-mix.m4a' },
+      ],
+    });
+
+    // Batch 1 saves chunks [1, 2] within session 1 (omitting chunkIndex on individual segments)
+    const afterB1 = saveTranscript(projectDir, session.id, {
+      engine: 'antigravity_native',
+      sessionIndex: 1,
+      chunkIndices: [1, 2],
+      segments: [
+        { startSec: 5, endSec: 20, speakerKey: 'Me', text: 'Batch 1 segment A' },
+        { startSec: 310, endSec: 330, speakerKey: 'Participant', text: 'Batch 1 segment B' },
+      ],
+    });
+    assert.deepEqual(afterB1.transcribedChunkIndices, [1, 2]);
+    assert.equal(afterB1.transcriptSegments.length, 2);
+
+    // Batch 2 appends chunks [3, 4] in the SAME session 1 -> must NOT drop Batch 1 segments even without preserveExisting
+    const afterB2 = saveTranscript(projectDir, session.id, {
+      engine: 'antigravity_native',
+      append: true,
+      sessionIndex: 1,
+      chunkIndices: [3, 4],
+      segments: [
+        { startSec: 605, endSec: 625, speakerKey: 'Me', text: 'Batch 2 segment C' },
+      ],
+    });
+    assert.deepEqual(afterB2.transcribedChunkIndices, [1, 2, 3, 4]);
+    assert.equal(afterB2.transcriptSegments.length, 3);
+    assert.equal(afterB2.transcriptSegments[0].text, 'Batch 1 segment A');
+    assert.equal(afterB2.transcriptSegments[2].text, 'Batch 2 segment C');
+
+    // Split single chunk: partial batch passes chunkIndices: [] (does not mark chunk 5 done yet)
+    updateMeetingMeta(projectDir, session.id, {
+      chunks: [
+        ...afterB2.chunks,
+        { chunkIndex: 5, sessionIndex: 2, startSec: 0, endSec: 600, durationSec: 600, importFile: 'chunk-005-import.wav' },
+      ],
+    });
+    const afterSplitPart1 = saveTranscript(projectDir, session.id, {
+      engine: 'antigravity_native',
+      append: true,
+      preserveExisting: true,
+      sessionIndex: 2,
+      chunkIndices: [],
+      segments: [{ startSec: 10, endSec: 30, speakerKey: 'Speaker', chunkIndex: 5, text: 'Chunk 5 part 1' }],
+    });
+    assert.deepEqual(afterSplitPart1.transcribedChunkIndices, [1, 2, 3, 4]);
+    assert.equal(afterSplitPart1.transcriptSegments.length, 4);
+
+    // Split single chunk final part passes preserveExisting: true + chunkIndices: [5] -> keeps part 1 AND marks chunk 5 done
+    const afterSplitPart2 = saveTranscript(projectDir, session.id, {
+      engine: 'antigravity_native',
+      append: true,
+      preserveExisting: true,
+      sessionIndex: 2,
+      chunkIndices: [5],
+      segments: [{ startSec: 310, endSec: 340, speakerKey: 'Speaker', chunkIndex: 5, text: 'Chunk 5 part 2' }],
+    });
+    assert.deepEqual(afterSplitPart2.transcribedChunkIndices, [1, 2, 3, 4, 5]);
+    assert.equal(afterSplitPart2.transcriptSegments.length, 5);
+    assert.ok(afterSplitPart2.transcriptSegments.some((s) => s.text === 'Chunk 5 part 1'));
+    assert.ok(afterSplitPart2.transcriptSegments.some((s) => s.text === 'Chunk 5 part 2'));
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('native-audio-planner slices oversized PCM WAVs, packs media-budget batches, and cleans up .native-prep', () => {
+  const projectDir = makeTempDir('meeting-planner-');
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Oversized WAV Import',
+      template: 'general_mom',
+    });
+
+    // Write a 30-second PCM WAV (16kHz * 2 bytes * 30s = 960,044 bytes)
+    const wav30s = makeTinyWavBuffer(30_000, 16000);
+    const wavPath = path.join(session.audioDir, 'chunk-001-import.wav');
+    fs.writeFileSync(wavPath, wav30s);
+
+    const parsed = parseWavHeader(wavPath);
+    assert.ok(parsed);
+    assert.equal(parsed.sampleRate, 16000);
+    assert.equal(parsed.durationSec, 30);
+
+    // Direct PCM WAV slicing
+    const sliceDir = path.join(session.audioDir, 'test-slices');
+    const sliced = slicePcmWavFile(wavPath, sliceDir, {
+      prefix: 'chunk-001',
+      sliceSeconds: 10,
+      baseStartSec: 0,
+    });
+    assert.equal(sliced.length, 3);
+    assert.equal(sliced[0].startSec, 0);
+    assert.equal(sliced[0].endSec, 10);
+    assert.equal(sliced[1].startSec, 10);
+    assert.equal(sliced[2].endSec, 30);
+    fs.rmSync(sliceDir, { recursive: true, force: true });
+
+    updateMeetingMeta(projectDir, session.id, {
+      chunks: [
+        {
+          chunkIndex: 1,
+          sessionIndex: 1,
+          startSec: 0,
+          endSec: 30,
+          durationSec: 30,
+          importFile: 'chunk-001-import.wav',
+          mixFile: 'chunk-001-import.wav',
+        },
+      ],
+    });
+    const fullMeeting = getMeeting(projectDir, session.id, { includeContent: true });
+
+    // Force split without external converter (pure Node.js WAV slicing path)
+    const plan = planNativeAgyExecution({
+      meeting: fullMeeting,
+      templateId: 'general_mom',
+      maxSingleFileBytes: 400_000,
+      maxBatchBytes: 450_000,
+      maxFilesPerBatch: 2,
+      sliceSeconds: 10,
+      converterOverride: null,
+    });
+    assert.equal(plan.mode, 'batched');
+    assert.equal(plan.split, true);
+    assert.ok(plan.prepDir && fs.existsSync(plan.prepDir));
+    assert.ok(plan.batchSteps.length >= 2);
+    // Only the final batch marks chunk #1 as completed
+    for (let i = 0; i < plan.batchSteps.length - 1; i += 1) {
+      assert.deepEqual(plan.batchSteps[i].completedChunkIndices, []);
+      assert.ok(plan.batchSteps[i].prompt.includes('chunkIndices: `[]`'));
+    }
+    const lastBatch = plan.batchSteps[plan.batchSteps.length - 1];
+    assert.deepEqual(lastBatch.completedChunkIndices, [1]);
+    assert.ok(lastBatch.prompt.includes('preserveExisting: `true`'));
+    assert.ok(lastBatch.prompt.includes('chunkIndices: `[1]`'));
+
+    // Cleanup removes .native-prep directory cleanly
+    plan.cleanup();
+    assert.equal(fs.existsSync(path.join(session.audioDir, '.native-prep')), false);
+
+    // Pack check: verify small meeting stays single-step without prepDir
+    const smallPlan = planNativeAgyExecution({
+      meeting: fullMeeting,
+      templateId: 'general_mom',
+      maxSingleFileBytes: 2 * 1024 * 1024,
+      maxBatchBytes: 2 * 1024 * 1024,
+    });
+    assert.equal(smallPlan.mode, 'single');
+    assert.equal(smallPlan.prepDir, null);
+
+    // packAudioBatches respects maxFilesPerBatch as well as maxBatchBytes
+    const packed = packAudioBatches(
+      [1, 2, 3, 4, 5].map((n) => ({ chunkIndex: n, sizeBytes: 100 })),
+      { maxBatchBytes: 10_000, maxFilesPerBatch: 2 }
+    );
+    assert.equal(packed.length, 3);
+    assert.deepEqual(packed[0].completedChunkIndices, [1, 2]);
+    assert.deepEqual(packed[1].completedChunkIndices, [3, 4]);
+    assert.deepEqual(packed[2].completedChunkIndices, [5]);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('MeetingService auto-batches large antigravity_native meetings across fresh agy CLI sessions and finishes with text-only summary', async () => {
+  const projectDir = makeTempDir('meeting-multibatch-proj-');
+  const dataDir = makeTempDir('meeting-multibatch-data-');
+  const binDir = makeTempDir('meeting-multibatch-bin-');
+  const promptsLogFile = path.join(dataDir, 'prompts.jsonl');
+  const storeModuleUrl = new URL('./meeting-store.mjs', import.meta.url).href;
+
+  try {
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: '2-Hour Roadmap Sync',
+      template: 'general_mom',
+    });
+
+    // Create 4 chunks of ~30 KB each (~120 KB total); configure agyMaxBatchBytes = 70 KB so it splits into 2 audio batches + 1 summary
+    const chunkMeta = [];
+    for (let i = 1; i <= 4; i += 1) {
+      const name = `chunk-${String(i).padStart(3, '0')}-mix.m4a`;
+      fs.writeFileSync(path.join(session.audioDir, name), Buffer.alloc(30_000, i));
+      chunkMeta.push({
+        chunkIndex: i,
+        sessionIndex: 1,
+        startSec: (i - 1) * 300,
+        endSec: i * 300,
+        durationSec: 300,
+        mixFile: name,
+      });
+    }
+    updateMeetingMeta(projectDir, session.id, { chunks: chunkMeta, durationSec: 1200 });
+
+    // Fake agy CLI that inspects the prompt and simulates MCP save_transcript (for batch steps) or save_summary (for final text-only step)
+    const fakeAgyMulti = path.join(binDir, 'agy-multi.mjs');
+    fs.writeFileSync(
+      fakeAgyMulti,
+      [
+        `#!${process.execPath}`,
+        `import fs from 'node:fs';`,
+        `import { saveSummary, saveTranscript } from ${JSON.stringify(storeModuleUrl)};`,
+        `const args = process.argv.slice(2);`,
+        `const pIdx = args.indexOf('-p');`,
+        `const prompt = pIdx >= 0 ? args[pIdx + 1] : '';`,
+        `fs.appendFileSync(${JSON.stringify(promptsLogFile)}, JSON.stringify({ prompt }) + '\\n');`,
+        `console.log(JSON.stringify({ type: 'init' }));`,
+        `if (prompt.includes('ห้ามเรียก \`meeting_save_summary\`')) {`,
+        `  const m = prompt.match(/chunkIndices:\\s*\`(\\[[^\\]]*\\])\`/);`,
+        `  const chunkIndices = m ? JSON.parse(m[1]) : [];`,
+        `  const append = /append:\\s*\`true\`/.test(prompt);`,
+        `  const preserveExisting = /preserveExisting:\\s*\`true\`/.test(prompt);`,
+        `  const segs = chunkIndices.map((idx) => ({`,
+        `    startSec: (idx - 1) * 300 + 5,`,
+        `    endSec: (idx - 1) * 300 + 25,`,
+        `    speakerKey: 'Me',`,
+        `    sessionIndex: 1,`,
+        `    chunkIndex: idx,`,
+        `    text: 'Transcribed chunk #' + idx,`,
+        `  }));`,
+        `  saveTranscript(${JSON.stringify(projectDir)}, ${JSON.stringify(session.id)}, {`,
+        `    engine: 'antigravity_native',`,
+        `    append,`,
+        `    preserveExisting,`,
+        `    sessionIndex: 1,`,
+        `    chunkIndices,`,
+        `    segments: segs,`,
+        `  });`,
+        `  console.log(JSON.stringify({ type: 'result', result: 'batch saved' }));`,
+        `} else {`,
+        `  saveSummary(${JSON.stringify(projectDir)}, ${JSON.stringify(session.id)}, {`,
+        `    template: 'general_mom',`,
+        `    markdown: '# สรุปการประชุม: 2-Hour Roadmap Sync\\n\\n- สรุปครบทั้ง 4 ช่วงจาก transcript.md',`,
+        `    decisions: ['อนุมัติ Roadmap Q3'],`,
+        `    actionItems: [{ title: 'จัดทำแผนเปิดตัว', owner: 'ทีม Product', priority: 'P1' }],`,
+        `  });`,
+        `  console.log(JSON.stringify({ type: 'result', result: 'summary saved' }));`,
+        `}`,
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const fakeAgyMediaErr = path.join(binDir, 'agy-media-err.mjs');
+    fs.writeFileSync(
+      fakeAgyMediaErr,
+      [
+        `#!${process.execPath}`,
+        `console.log(JSON.stringify({ type: 'init' }));`,
+        `console.error('error: agent executor error: generating and executing: resolving message[24] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824');`,
+        `process.exit(1);`,
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    let currentBin = fakeAgyMulti;
+    const svc = new MeetingService(dataDir, {
+      agyDetectFn: () => currentBin,
+      agyMaxBatchBytes: 70_000,
+      agyMaxSingleFileBytes: 50_000,
+      agyMaxFilesPerBatch: 8,
+    });
+
+    const startedTx = await svc.handleToolCall('app_meeting_start_transcription', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      engine: 'antigravity_native',
+      template: 'general_mom',
+    });
+    const nativePrompt = startedTx.structuredContent.transcriptionJob.agentPrompt;
+
+    const dispatched = await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: nativePrompt,
+      label: 'วิเคราะห์และสรุปด้วย Antigravity Native',
+    });
+    assert.equal(dispatched.structuredContent.ok, true);
+    assert.equal(dispatched.structuredContent.runner, 'agy_cli');
+
+    const waitUntil = async (fn, timeoutMs = 8000) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return false;
+    };
+
+    const finished = await waitUntil(async () => {
+      const snap = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      return (
+        snap.structuredContent.backgroundAgentJob === null &&
+        Boolean(snap.structuredContent.selectedMeeting?.hasSummary)
+      );
+    });
+    assert.equal(finished, true, 'Expected multi-batch agy pipeline to complete transcript batches and final summary');
+
+    // Verify 3 distinct agy CLI invocations: Batch 1 (chunks 1-2), Batch 2 (chunks 3-4), Summary (text-only!)
+    const prompts = fs
+      .readFileSync(promptsLogFile, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l).prompt);
+    assert.equal(prompts.length, 3);
+    assert.ok(prompts[0].includes('chunk-001-mix.m4a'));
+    assert.ok(prompts[0].includes('chunk-002-mix.m4a'));
+    assert.ok(!prompts[0].includes('chunk-003-mix.m4a'));
+    assert.ok(prompts[1].includes('chunk-003-mix.m4a'));
+    assert.ok(prompts[1].includes('chunk-004-mix.m4a'));
+    assert.ok(!prompts[1].includes('chunk-001-mix.m4a'));
+    assert.ok(prompts[1].includes('append: `true`'));
+    assert.ok(prompts[1].includes('preserveExisting: `true`'));
+    assert.ok(prompts[2].includes('transcript.md'));
+    assert.ok(!prompts[2].includes('chunk-001-mix.m4a'));
+    assert.ok(!prompts[2].includes('chunk-004-mix.m4a'));
+
+    // Verify final meeting state has ALL 4 chunks transcribed and summarized
+    const finalMeeting = getMeeting(projectDir, session.id, { includeContent: true });
+    assert.deepEqual(finalMeeting.transcribedChunkIndices, [1, 2, 3, 4]);
+    assert.equal(finalMeeting.transcriptSegments.length, 4);
+    assert.equal(finalMeeting.hasSummary, true);
+    assert.equal(finalMeeting.hasPendingAudio, false);
+    assert.equal(finalMeeting.summaryStale, false);
+
+    // Also verify mediaBudgetExceeded surfaces a clear actionable Thai error if it ever occurs
+    currentBin = fakeAgyMediaErr;
+    svc._agyCliCache = undefined;
+    await svc.handleToolCall('app_meeting_dispatch_background', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      prompt: 'Direct single run media error test',
+    });
+    let snapMediaErr = null;
+    const gotMediaErr = await waitUntil(async () => {
+      snapMediaErr = await svc.handleToolCall('app_meeting_snapshot', {
+        projectPath: projectDir,
+        meetingId: session.id,
+      });
+      return snapMediaErr.structuredContent.backgroundAgentJob?.status === 'stopped';
+    });
+    assert.equal(gotMediaErr, true);
+    assert.match(snapMediaErr.structuredContent.backgroundAgentJob.error, /24 MB/);
+    assert.match(snapMediaErr.structuredContent.backgroundAgentJob.error, /Local Whisper|ffmpeg/);
   } finally {
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });

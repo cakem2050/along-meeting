@@ -44,6 +44,12 @@ export const VALID_ENGINES = new Set(['antigravity_native', 'local_whisper', 'ge
 export const VALID_ANTIGRAVITY_MODELS = new Set(['pro', 'flash', 'flash_lite']);
 export const VALID_SOURCES = new Set(['both', 'mic', 'system']);
 export const VALID_TEMPLATES = new Set(MEETING_TEMPLATES.map((t) => t.id));
+export const LIVE_SPEED_PRESETS = {
+  fast: { liveChunkSecondsFast: 30, liveChunkSecondsNative: 60, liveSummaryEveryChunks: 2 },
+  balanced: { liveChunkSecondsFast: 60, liveChunkSecondsNative: 120, liveSummaryEveryChunks: 2 },
+  saver: { liveChunkSecondsFast: 60, liveChunkSecondsNative: 180, liveSummaryEveryChunks: 3 },
+};
+export const VALID_LIVE_SPEED_PRESETS = new Set(['fast', 'balanced', 'saver', 'custom']);
 
 const LEGACY_PLUGIN_DATA_DIR = path.join(
   os.homedir(),
@@ -53,9 +59,30 @@ const LEGACY_PLUGIN_DATA_DIR = path.join(
   'one-geo-survey-skills'
 );
 
-export function resolveMeetingDataDir(pluginDataDir) {
+export function isStandaloneMode(env = process.env) {
+  return String(env?.ALONG_MEETING_STANDALONE || '').trim() === '1';
+}
+
+export function isKeychainManagedMode(env = process.env) {
+  return String(env?.ALONG_MEETING_KEYCHAIN_MANAGED || '').trim() === '1';
+}
+
+export function getDefaultStandaloneLibraryDir(env = process.env) {
+  const override = String(env?.ALONG_MEETING_DEFAULT_LIBRARY_DIR || '').trim();
+  if (override) return path.resolve(override);
+  return path.join(os.homedir(), 'Documents', 'AlongMeeting');
+}
+
+export function resolveMeetingDataDir(pluginDataDir, env = process.env) {
   if (typeof pluginDataDir === 'string' && pluginDataDir.trim() && !pluginDataDir.includes('${PLUGIN_DATA}')) {
     return path.resolve(pluginDataDir.trim());
+  }
+  const envDataDir = String(env?.ALONG_MEETING_DATA_DIR || '').trim();
+  if (envDataDir) {
+    return path.resolve(envDataDir);
+  }
+  if (isStandaloneMode(env) && process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'AlongMeeting');
   }
   return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'along-meeting');
 }
@@ -73,6 +100,8 @@ export function isLiveRecordingSupportedPlatform(platform = process.platform) {
 }
 
 export function getNativeRecorderPath(platform = process.platform) {
+  const envOverride = String(process.env.ALONG_MEETING_NATIVE_RECORDER_PATH || '').trim();
+  if (envOverride) return path.resolve(envOverride);
   if (platform === 'win32') {
     return path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'meeting-audio-capture-win-x64.exe');
   }
@@ -124,6 +153,7 @@ export function detectWhisperBinary(customPath, pluginDataDir, platform = proces
   }
   const candidates = [
     customPath || '',
+    process.env.ALONG_MEETING_WHISPER_BIN_PATH || '',
     process.env.WHISPER_CLI_PATH || '',
     ...(platform === 'darwin'
       ? [path.join(REPO_ROOT, 'scripts', 'meeting', 'bin', 'whisper-cli')]
@@ -207,18 +237,29 @@ export function detectFfprobe(pluginDataDir, platform = process.platform) {
   return findExecutable(candidates, platform);
 }
 
-export function getDefaultMeetingConfig() {
+export function getDefaultMeetingConfig(env = process.env) {
+  const standalone = isStandaloneMode(env);
+  const defaultEngine = standalone
+    ? (String(env?.GEMINI_API_KEY || '').trim() ? 'gemini_api' : 'local_whisper')
+    : 'antigravity_native';
   return {
     configVersion: CONFIG_SCHEMA_VERSION,
-    defaultEngine: 'antigravity_native',
+    defaultEngine,
     defaultSource: 'both',
     defaultTemplate: 'general_mom',
     defaultLanguage: 'th',
     chunkSeconds: 300,
+    liveModeEnabled: false,
+    liveSpeedPreset: 'fast',
+    liveChunkSecondsFast: 30,
+    liveChunkSecondsNative: 60,
+    liveSummaryEveryChunks: 2,
+    liveAutoFinalPolish: true,
     whisperBinaryPath: '',
     whisperModelPath: '',
     agyCliPath: '',
     agyCliModel: '',
+    liveAgyCliModel: '',
     geminiApiKey: '',
     geminiModel: 'gemini-2.5-flash',
     antigravityModel: 'pro',
@@ -307,10 +348,29 @@ export function loadMeetingConfig(pluginDataDir) {
       chunkSeconds: Number.isFinite(Number(raw.chunkSeconds))
         ? Math.max(30, Math.min(1800, Math.round(Number(raw.chunkSeconds))))
         : defaults.chunkSeconds,
+      liveModeEnabled:
+        typeof raw.liveModeEnabled === 'boolean' ? raw.liveModeEnabled : defaults.liveModeEnabled,
+      liveSpeedPreset: VALID_LIVE_SPEED_PRESETS.has(raw.liveSpeedPreset)
+        ? raw.liveSpeedPreset
+        : defaults.liveSpeedPreset,
+      liveChunkSecondsFast: Number.isFinite(Number(raw.liveChunkSecondsFast))
+        ? Math.max(15, Math.min(300, Math.round(Number(raw.liveChunkSecondsFast))))
+        : defaults.liveChunkSecondsFast,
+      liveChunkSecondsNative: Number.isFinite(Number(raw.liveChunkSecondsNative))
+        ? Math.max(30, Math.min(600, Math.round(Number(raw.liveChunkSecondsNative))))
+        : defaults.liveChunkSecondsNative,
+      liveSummaryEveryChunks: Number.isFinite(Number(raw.liveSummaryEveryChunks))
+        ? Math.max(1, Math.min(10, Math.round(Number(raw.liveSummaryEveryChunks))))
+        : defaults.liveSummaryEveryChunks,
+      liveAutoFinalPolish:
+        typeof raw.liveAutoFinalPolish === 'boolean'
+          ? raw.liveAutoFinalPolish
+          : defaults.liveAutoFinalPolish,
       whisperBinaryPath: typeof raw.whisperBinaryPath === 'string' ? raw.whisperBinaryPath.trim() : '',
       whisperModelPath: typeof raw.whisperModelPath === 'string' ? raw.whisperModelPath.trim() : '',
       agyCliPath: typeof raw.agyCliPath === 'string' ? raw.agyCliPath.trim() : '',
       agyCliModel: typeof raw.agyCliModel === 'string' ? raw.agyCliModel.trim() : '',
+      liveAgyCliModel: typeof raw.liveAgyCliModel === 'string' ? raw.liveAgyCliModel.trim() : '',
       geminiApiKey: typeof raw.geminiApiKey === 'string' ? raw.geminiApiKey.trim() : '',
       geminiModel: typeof raw.geminiModel === 'string' && raw.geminiModel.trim()
         ? raw.geminiModel.trim()
@@ -344,6 +404,30 @@ export function saveMeetingConfig(pluginDataDir, patch) {
     if (patch.chunkSeconds !== undefined && Number.isFinite(Number(patch.chunkSeconds))) {
       next.chunkSeconds = Math.max(30, Math.min(1800, Math.round(Number(patch.chunkSeconds))));
     }
+    if (typeof patch.liveModeEnabled === 'boolean') {
+      next.liveModeEnabled = patch.liveModeEnabled;
+    }
+    if (VALID_LIVE_SPEED_PRESETS.has(patch.liveSpeedPreset)) {
+      next.liveSpeedPreset = patch.liveSpeedPreset;
+      const presetVals = LIVE_SPEED_PRESETS[patch.liveSpeedPreset];
+      if (presetVals) {
+        if (patch.liveChunkSecondsFast === undefined) next.liveChunkSecondsFast = presetVals.liveChunkSecondsFast;
+        if (patch.liveChunkSecondsNative === undefined) next.liveChunkSecondsNative = presetVals.liveChunkSecondsNative;
+        if (patch.liveSummaryEveryChunks === undefined) next.liveSummaryEveryChunks = presetVals.liveSummaryEveryChunks;
+      }
+    }
+    if (patch.liveChunkSecondsFast !== undefined && Number.isFinite(Number(patch.liveChunkSecondsFast))) {
+      next.liveChunkSecondsFast = Math.max(15, Math.min(300, Math.round(Number(patch.liveChunkSecondsFast))));
+    }
+    if (patch.liveChunkSecondsNative !== undefined && Number.isFinite(Number(patch.liveChunkSecondsNative))) {
+      next.liveChunkSecondsNative = Math.max(30, Math.min(600, Math.round(Number(patch.liveChunkSecondsNative))));
+    }
+    if (patch.liveSummaryEveryChunks !== undefined && Number.isFinite(Number(patch.liveSummaryEveryChunks))) {
+      next.liveSummaryEveryChunks = Math.max(1, Math.min(10, Math.round(Number(patch.liveSummaryEveryChunks))));
+    }
+    if (typeof patch.liveAutoFinalPolish === 'boolean') {
+      next.liveAutoFinalPolish = patch.liveAutoFinalPolish;
+    }
     if (typeof patch.whisperBinaryPath === 'string') {
       next.whisperBinaryPath = patch.whisperBinaryPath.trim();
     }
@@ -356,10 +440,18 @@ export function saveMeetingConfig(pluginDataDir, patch) {
     if (typeof patch.agyCliModel === 'string') {
       next.agyCliModel = patch.agyCliModel.trim();
     }
+    if (typeof patch.liveAgyCliModel === 'string') {
+      next.liveAgyCliModel = patch.liveAgyCliModel.trim();
+    }
     if (typeof patch.geminiApiKey === 'string') {
       // Allow explicit empty string to clear; ignore masked placeholder
       if (!patch.geminiApiKey.includes('••••')) {
-        next.geminiApiKey = patch.geminiApiKey.trim();
+        if (isKeychainManagedMode()) {
+          // Never write plaintext API key to JSON when managed by macOS Keychain
+          next.geminiApiKey = '';
+        } else {
+          next.geminiApiKey = patch.geminiApiKey.trim();
+        }
       }
     }
     if (typeof patch.geminiModel === 'string' && patch.geminiModel.trim()) {
@@ -413,10 +505,19 @@ export function redactMeetingConfigForUi(config, pluginDataDir) {
     defaultTemplate: config.defaultTemplate,
     defaultLanguage: config.defaultLanguage,
     chunkSeconds: config.chunkSeconds,
+    liveModeEnabled: Boolean(config.liveModeEnabled),
+    liveSpeedPreset: VALID_LIVE_SPEED_PRESETS.has(config.liveSpeedPreset)
+      ? config.liveSpeedPreset
+      : 'fast',
+    liveChunkSecondsFast: config.liveChunkSecondsFast ?? 30,
+    liveChunkSecondsNative: config.liveChunkSecondsNative ?? 60,
+    liveSummaryEveryChunks: config.liveSummaryEveryChunks ?? 2,
+    liveAutoFinalPolish: config.liveAutoFinalPolish !== false,
     whisperBinaryPath: config.whisperBinaryPath,
     whisperModelPath: config.whisperModelPath,
     agyCliPath: config.agyCliPath || '',
     agyCliModel: config.agyCliModel || '',
+    liveAgyCliModel: config.liveAgyCliModel || '',
     detectedWhisperBinary: detectedBin,
     detectedWhisperModel: detectedModel,
     detectedAgyCli: detectedAgy,
@@ -514,7 +615,7 @@ export function listEnrichedRecentProjects(pluginDataDir, currentProjectPath) {
   });
 }
 
-export function resolveInitialProjectPath(pluginDataDir) {
+export function resolveInitialProjectPath(pluginDataDir, env = process.env) {
   const config = loadMeetingConfig(pluginDataDir);
   if (config.lastProjectPath && isExistingDirectory(config.lastProjectPath)) {
     return config.lastProjectPath;
@@ -522,6 +623,15 @@ export function resolveInitialProjectPath(pluginDataDir) {
   for (const item of config.recentProjects || []) {
     if (item.path && isExistingDirectory(item.path)) {
       return item.path;
+    }
+  }
+  if (isStandaloneMode(env)) {
+    const libraryDir = getDefaultStandaloneLibraryDir(env);
+    try {
+      fs.mkdirSync(libraryDir, { recursive: true });
+      return libraryDir;
+    } catch {
+      // Fall through to cwd if library dir cannot be created
     }
   }
   return process.cwd();

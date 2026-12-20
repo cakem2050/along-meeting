@@ -1,6 +1,9 @@
 import path from 'node:path';
 import {
   MEETING_TEMPLATES,
+  getDefaultStandaloneLibraryDir,
+  isKeychainManagedMode,
+  isStandaloneMode,
   listEnrichedRecentProjects,
   loadMeetingConfig,
   manageRecentProject,
@@ -9,6 +12,7 @@ import {
   resolveInitialProjectPath,
   saveMeetingConfig,
 } from './meeting-config.mjs';
+import { WhisperModelDownloader } from './whisper-downloader.mjs';
 import {
   browseDirectories,
   isExistingDirectory,
@@ -23,6 +27,7 @@ import {
   PDF_ENGINE_DISPLAY_NAME,
   PDF_ENGINE_ID,
   generateMeetingPdf,
+  generateTranscriptPdf,
 } from './pdf-report.mjs';
 import {
   addBookmark,
@@ -46,12 +51,24 @@ import { RecorderManager } from './recorder-manager.mjs';
 import {
   TranscribeManager,
   buildAgentSummaryPrompt,
+  summarizeDeltaWithGemini,
 } from './transcribe-manager.mjs';
 import {
   AgyCliRunner,
   detectAgyCli,
   launchAgySetupTerminal,
 } from './agy-cli-runner.mjs';
+import {
+  DEFAULT_AGY_MAX_BATCH_BYTES,
+  DEFAULT_AGY_MAX_FILES_PER_BATCH,
+  DEFAULT_AGY_MAX_SINGLE_FILE_BYTES,
+  formatBytesMb,
+  planNativeAgyExecution,
+} from './native-audio-planner.mjs';
+import {
+  LivePipelineManager,
+  resolveLiveEnginePairing,
+} from './live-pipeline-manager.mjs';
 import {
   createBackgroundConversation,
   deleteConversation,
@@ -147,6 +164,10 @@ export function buildMeetingToolDefinitions() {
           },
           rawMarkdown: { type: 'string' },
           append: { type: 'boolean', description: 'Append new round segments onto existing transcript instead of replacing.' },
+          preserveExisting: {
+            type: 'boolean',
+            description: 'Keep all existing transcript segments when appending partial/batched chunks.',
+          },
           sessionIndex: { type: 'number', description: 'Recording round number for incoming segments.' },
           chunkIndices: {
             type: 'array',
@@ -171,6 +192,11 @@ export function buildMeetingToolDefinitions() {
             enum: ['general_mom', 'client_discovery', 'standup_sprint', 'tech_review'],
           },
           markdown: { type: 'string', description: 'Full Markdown summary content' },
+          stage: {
+            type: 'string',
+            enum: ['live_draft', 'final'],
+            description: 'Summary stage: "live_draft" skips PDF generation during active live recording; "final" (default) auto-generates report.pdf.',
+          },
           decisions: {
             type: 'array',
             items: { type: 'string' },
@@ -196,15 +222,20 @@ export function buildMeetingToolDefinitions() {
     {
       name: 'meeting_export_pdf',
       description:
-        'Generate an Executive A4 PDF meeting report at docs/meetings/<meetingId>/report.pdf from summary.md, decisions, action items, bookmarks, and optionally the full transcript appendix.',
+        'Generate an Executive A4 PDF report at docs/meetings/<meetingId>/report.pdf (summary + optional full transcript appendix) or docs/meetings/<meetingId>/transcript.pdf (standalone full transcript + bookmarks, works without a summary).',
       inputSchema: {
         type: 'object',
         properties: {
           projectPath: { type: 'string', description: 'Workspace root path' },
           meetingId: { type: 'string', description: 'Meeting folder ID' },
+          kind: {
+            type: 'string',
+            enum: ['report', 'transcript'],
+            description: 'PDF kind to generate: "report" (default, report.pdf) or "transcript" (standalone transcript.pdf)',
+          },
           includeTranscript: {
             type: 'boolean',
-            description: 'Append full transcript as an appendix in the PDF (default: false)',
+            description: 'Append full transcript as an appendix in report.pdf (default: false; ignored when kind="transcript")',
           },
         },
         required: ['projectPath', 'meetingId'],
@@ -237,8 +268,25 @@ export function buildMeetingToolDefinitions() {
           language: { type: 'string' },
           chunkSeconds: { type: 'number' },
           startMicMuted: { type: 'boolean' },
+          liveMode: { type: 'boolean', description: 'Enable live incremental transcription & rolling summary while recording.' },
+          liveSpeedPreset: { type: 'string', enum: ['fast', 'balanced', 'saver', 'custom'] },
+          engine: { type: 'string', enum: ['antigravity_native', 'local_whisper', 'gemini_api'] },
           groupId: { type: ['string', 'null'] },
         },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_set_live_processing',
+      description: 'App-only tool to pause, resume, or retry the active live incremental transcription/summarization pipeline during recording.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+          action: { type: 'string', enum: ['pause', 'resume', 'retry'] },
+        },
+        required: ['meetingId', 'action'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -475,10 +523,17 @@ export function buildMeetingToolDefinitions() {
           defaultTemplate: { type: 'string' },
           defaultLanguage: { type: 'string' },
           chunkSeconds: { type: 'number' },
+          liveModeEnabled: { type: 'boolean' },
+          liveSpeedPreset: { type: 'string', enum: ['fast', 'balanced', 'saver', 'custom'] },
+          liveChunkSecondsFast: { type: 'number' },
+          liveChunkSecondsNative: { type: 'number' },
+          liveSummaryEveryChunks: { type: 'number' },
+          liveAutoFinalPolish: { type: 'boolean' },
           whisperBinaryPath: { type: 'string' },
           whisperModelPath: { type: 'string' },
           agyCliPath: { type: 'string' },
           agyCliModel: { type: 'string' },
+          liveAgyCliModel: { type: 'string' },
           geminiApiKey: { type: 'string' },
           geminiModel: { type: 'string' },
           antigravityModel: { type: 'string', enum: ['pro', 'flash', 'flash_lite'] },
@@ -552,12 +607,13 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_export_pdf',
-      description: 'App-only tool to export or regenerate docs/meetings/<meetingId>/report.pdf and return updated snapshot.',
+      description: 'App-only tool to export or regenerate docs/meetings/<meetingId>/report.pdf or transcript.pdf and return updated snapshot.',
       inputSchema: {
         type: 'object',
         properties: {
           projectPath: { type: 'string' },
           meetingId: { type: 'string' },
+          kind: { type: 'string', enum: ['report', 'transcript'] },
           includeTranscript: { type: 'boolean' },
         },
         required: ['meetingId'],
@@ -566,12 +622,13 @@ export function buildMeetingToolDefinitions() {
     },
     {
       name: 'app_meeting_open_pdf',
-      description: 'App-only tool to open docs/meetings/<meetingId>/report.pdf in default viewer (Preview) or reveal it in Finder.',
+      description: 'App-only tool to open docs/meetings/<meetingId>/report.pdf or transcript.pdf in default viewer (Preview) or reveal it in Finder.',
       inputSchema: {
         type: 'object',
         properties: {
           projectPath: { type: 'string' },
           meetingId: { type: 'string' },
+          kind: { type: 'string', enum: ['report', 'transcript'] },
           mode: { type: 'string', enum: ['open', 'reveal'] },
         },
         required: ['meetingId'],
@@ -650,6 +707,30 @@ export function buildMeetingToolDefinitions() {
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'app_meeting_download_whisper_model',
+      description: 'App-only tool to start, cancel, or inspect on-demand download of the offline Whisper model.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['start', 'cancel', 'status'] },
+          projectPath: { type: 'string' },
+          meetingId: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'app_meeting_set_runtime_secret',
+      description: 'App-only tool used by the macOS Standalone Keychain host to update GEMINI_API_KEY in memory without writing plaintext secrets to disk.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          geminiApiKey: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ];
 }
 
@@ -663,8 +744,6 @@ export class MeetingService {
     this.pluginDataDir = pluginDataDir;
     this.conversationEnv = options.conversationEnv || process.env;
     this.fetchImpl = options.fetchImpl || fetch;
-    this.recorder = new RecorderManager(pluginDataDir);
-    this.transcriber = new TranscribeManager(pluginDataDir, { fetchImpl: this.fetchImpl });
     this.agyRunner =
       options.agyRunner ||
       new AgyCliRunner({
@@ -676,10 +755,108 @@ export class MeetingService {
       options.agyDetectFn ||
       ((customPath) => detectAgyCli(customPath, { env: options.agyEnv || process.env }));
     this.agySetupFn = options.agySetupFn || ((opts) => launchAgySetupTerminal(opts));
+    this.agyMaxBatchBytes = options.agyMaxBatchBytes ?? DEFAULT_AGY_MAX_BATCH_BYTES;
+    this.agyMaxSingleFileBytes = options.agyMaxSingleFileBytes ?? DEFAULT_AGY_MAX_SINGLE_FILE_BYTES;
+    this.agyMaxFilesPerBatch = options.agyMaxFilesPerBatch ?? DEFAULT_AGY_MAX_FILES_PER_BATCH;
+    this.agySplitSliceSeconds = options.agySplitSliceSeconds;
+    this.agyConverterOverride = options.agyConverterOverride;
+    this.transcriber = new TranscribeManager(pluginDataDir, { fetchImpl: this.fetchImpl });
+    this.whisperDownloader =
+      options.whisperDownloader ||
+      new WhisperModelDownloader({
+        pluginDataDir,
+        fetchImpl: this.fetchImpl,
+        onProgress: (status) => {
+          if (status.state === 'ready') {
+            this.recorder?.invalidateEnvironmentCache?.();
+          }
+          if (typeof options.onWhisperDownloadProgress === 'function') {
+            options.onWhisperDownloadProgress(status);
+          }
+        },
+      });
+    this.livePipeline =
+      options.livePipeline ||
+      new LivePipelineManager(pluginDataDir, {
+        agyRunner: this.agyRunner,
+        getAgyCliPath: () => this.getCachedAgyCli({ force: false }),
+        fetchImpl: this.fetchImpl,
+        ...(options.liveRunWhisperFn ? { runWhisperFn: options.liveRunWhisperFn } : {}),
+        ...(options.liveTranscribeGeminiFn ? { transcribeGeminiFn: options.liveTranscribeGeminiFn } : {}),
+        ...(options.liveSummarizeGeminiFn ? { summarizeGeminiFn: options.liveSummarizeGeminiFn } : {}),
+        maxBatchBytes: this.agyMaxBatchBytes,
+        maxFilesPerBatch: this.agyMaxFilesPerBatch,
+        onFinalPolish: (payload) => this._runLiveFinalPolish(payload),
+      });
+    this.recorder = new RecorderManager(pluginDataDir, {
+      onChunkFinalized: (ev) => {
+        if (ev?.liveMode) {
+          this.livePipeline.enqueueChunk(ev);
+        }
+      },
+      onRecordingStopped: (ev) => {
+        if (ev?.liveMode) {
+          this.livePipeline.onRecordingStopped(ev);
+        }
+      },
+    });
     this.bgJobs = new Map();
+    this._nativePromptContexts = new Map();
     this.lastProjectPath = null;
     this._agyCliCache = undefined;
     this._agyCliCacheAt = 0;
+  }
+
+  async _runLiveFinalPolish({
+    projectPath,
+    meetingId,
+    templateId,
+    summaryEngine,
+    geminiKey,
+    geminiModel,
+  }) {
+    const latestMeeting = getMeeting(projectPath, meetingId, { includeContent: true });
+    if (!latestMeeting || !latestMeeting.hasTranscript) return;
+    const tpl = templateId || latestMeeting.template || 'general_mom';
+
+    if (summaryEngine === 'gemini_api' && geminiKey) {
+      const res = await (this.livePipeline?.summarizeGeminiFn || summarizeDeltaWithGemini)({
+        apiKey: geminiKey,
+        model: geminiModel || 'gemini-2.5-flash',
+        meeting: latestMeeting,
+        templateId: tpl,
+        fullTranscriptMarkdown: latestMeeting.transcriptMarkdown || '',
+        stage: 'final',
+        fetchImpl: this.fetchImpl,
+      });
+      await this.handleToolCall('meeting_save_summary', {
+        projectPath,
+        meetingId,
+        template: tpl,
+        markdown: res.markdown,
+        decisions: res.decisions,
+        actionItems: res.actionItems,
+        stage: 'final',
+      });
+      return;
+    }
+
+    if (summaryEngine === 'agy_cli' && this.getCachedAgyCli({ force: false })) {
+      const summaryPrompt = buildAgentSummaryPrompt({
+        meeting: latestMeeting,
+        templateId: tpl,
+        mode: 'from_transcript',
+      });
+      await this.handleToolCall('app_meeting_dispatch_background', {
+        projectPath,
+        meetingId,
+        prompt: summaryPrompt,
+        title: `สรุปฉบับสมบูรณ์: ${latestMeeting.title}`,
+        label: 'เรียบเรียงสรุปฉบับสมบูรณ์ (Final Polish)',
+        baselineSummaryUpdatedAt: latestMeeting.summaryUpdatedAt || null,
+        runner: 'agy_cli',
+      });
+    }
   }
 
   _appendBgJobLog(job, entry) {
@@ -703,6 +880,108 @@ export class MeetingService {
     if (job.logs.length > MAX_BG_JOB_LOGS) {
       job.logs.splice(0, job.logs.length - MAX_BG_JOB_LOGS);
     }
+  }
+
+  _cleanupBgJob(meetingId) {
+    if (!meetingId) return;
+    const job = this.bgJobs.get(meetingId);
+    if (!job) return;
+    job.cancelled = true;
+    if (typeof job.cleanupPrep === 'function') {
+      const fn = job.cleanupPrep;
+      job.cleanupPrep = null;
+      try {
+        fn();
+      } catch {
+        // ignore cleanup failures
+      }
+    }
+  }
+
+  _formatAgyStopError(res, stepContext = null) {
+    const stepPrefix =
+      stepContext?.phase === 'transcribe_batch'
+        ? `รอบถอดเสียงที่ ${stepContext.batchIndex}/${stepContext.totalBatches}: `
+        : '';
+    if (res.timedOut) {
+      return `${stepPrefix}Antigravity CLI (agy) ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกผล — สามารถกดลองใหม่ได้`;
+    }
+    if (res.needsAuth) {
+      return 'Antigravity CLI (agy) ยังไม่ได้ล็อกอิน — กดปุ่ม "ล็อกอิน agy" เพื่อเข้าสู่ระบบครั้งเดียว แล้วลองใหม่';
+    }
+    if (res.needsMcpPermission) {
+      return 'Antigravity CLI (agy) ถูกปฏิเสธสิทธิ์เรียก MCP ในโหมด headless — เพิ่ม "mcp(along-meeting_meeting/*)" ใน permissions.allow ของ ~/.gemini/antigravity-cli/settings.json (หรืออัปเดต agy CLI เป็นรุ่นล่าสุด) แล้วลองใหม่';
+    }
+    if (res.mediaBudgetExceeded) {
+      return `${stepPrefix}ขนาดไฟล์เสียงเกินขีดจำกัดสื่อ 24 MB ต่อรอบของ Antigravity — แนะนำติดตั้ง ffmpeg เพื่อตัดแบ่งไฟล์ขนาดใหญ่อัตโนมัติ, ลดขนาด Chunk ใน Settings, หรือสลับใช้ Local Whisper`;
+    }
+    if (res.error) {
+      const shortErr = String(res.error).replace(/\s+/g, ' ').slice(0, 260);
+      return `${stepPrefix}Antigravity CLI (agy) หยุดทำงานก่อนบันทึก${stepContext?.phase === 'transcribe_batch' ? 'บทสนทนา' : 'สรุป'}: ${shortErr}`;
+    }
+    if (stepContext?.phase === 'transcribe_batch') {
+      return `${stepPrefix}Antigravity CLI (agy) ทำงานเสร็จแล้วแต่ยังไม่พบบทสนทนาที่บันทึกใหม่ — ตรวจสอบว่าเชื่อมปลั๊กอิน along-meeting แล้วหรือกดลองใหม่`;
+    }
+    return 'Antigravity CLI (agy) ทำงานเสร็จแล้วแต่ยังไม่พบสรุปประชุมใหม่ — ตรวจสอบว่าเชื่อมปลั๊กอิน along-meeting แล้วหรือกดลองใหม่';
+  }
+
+  _resolveNativeDispatchPlan(meeting, promptText) {
+    if (!meeting || !Array.isArray(meeting.chunks) || meeting.chunks.length === 0) return null;
+    const rawPrompt = String(promptText || '');
+    const cached = this._nativePromptContexts.get(meeting.id);
+
+    let ctx = null;
+    if (cached && cached.prompt === rawPrompt) {
+      ctx = cached;
+    } else if (
+      meeting.audioDir &&
+      rawPrompt.includes(meeting.audioDir) &&
+      /chunk-\d+[^`\s]*\.(m4a|wav|mp3|ogg|webm|flac|aac|caf)/i.test(rawPrompt)
+    ) {
+      const matchedIndices = [];
+      for (const m of rawPrompt.matchAll(/chunk-(\d+)-/gi)) {
+        const idx = Number(m[1]);
+        if (Number.isInteger(idx) && idx >= 1) matchedIndices.push(idx);
+      }
+      const uniqueIndices = [...new Set(matchedIndices)];
+      const excludeMic = /-system\.wav/i.test(rawPrompt) && !/-mix\.m4a/i.test(rawPrompt);
+      const incremental = /append:\s*`?true`?/i.test(rawPrompt);
+      ctx = {
+        templateId: meeting.template,
+        incremental,
+        excludeMic,
+        targetChunkIndices:
+          uniqueIndices.length > 0 ? uniqueIndices : meeting.chunks.map((c) => c.chunkIndex),
+        customInstructions: '',
+      };
+    }
+
+    if (!ctx) return null;
+
+    const targetSet =
+      Array.isArray(ctx.targetChunkIndices) && ctx.targetChunkIndices.length > 0
+        ? new Set(ctx.targetChunkIndices)
+        : null;
+    const targetChunks = targetSet
+      ? meeting.chunks.filter((c) => targetSet.has(c.chunkIndex))
+      : meeting.chunks;
+
+    if (targetChunks.length === 0) return null;
+
+    return planNativeAgyExecution({
+      meeting,
+      targetChunks,
+      templateId: ctx.templateId || meeting.template,
+      incremental: Boolean(ctx.incremental),
+      excludeMic: Boolean(ctx.excludeMic),
+      customInstructions: ctx.customInstructions || '',
+      pluginDataDir: this.pluginDataDir,
+      maxBatchBytes: this.agyMaxBatchBytes,
+      maxSingleFileBytes: this.agyMaxSingleFileBytes,
+      maxFilesPerBatch: this.agyMaxFilesPerBatch,
+      ...(this.agySplitSliceSeconds ? { sliceSeconds: this.agySplitSliceSeconds } : {}),
+      ...(this.agyConverterOverride !== undefined ? { converterOverride: this.agyConverterOverride } : {}),
+    });
   }
 
   _serializeBgJob(job) {
@@ -758,8 +1037,9 @@ export class MeetingService {
       return this._serializeBgJob(job);
     }
 
-    if (Date.now() - job.startedAt > BG_JOB_TIMEOUT_MS) {
+    if (Date.now() - job.startedAt > (job.maxDurationMs || BG_JOB_TIMEOUT_MS)) {
       if (job.runner === 'agy_cli') {
+        this._cleanupBgJob(meetingId);
         this.agyRunner.cancelJob(meetingId);
       }
       job.status = 'stopped';
@@ -829,7 +1109,12 @@ export class MeetingService {
       m.groupId && !validGroupIds.has(m.groupId) ? { ...m, groupId: null } : m
     );
     const recording = this.recorder.getRecordingStatus();
-    const selectedId = meetingId || recording.meetingId || meetings[0]?.id || null;
+    const selectedId =
+      (recording.isRecording && recording.meetingId) ||
+      meetingId ||
+      recording.meetingId ||
+      meetings[0]?.id ||
+      null;
     const rawSelectedMeeting = selectedId ? getMeeting(resolvedProject, selectedId, { includeContent: true }) : null;
     const selectedMeeting =
       rawSelectedMeeting && rawSelectedMeeting.groupId && !validGroupIds.has(rawSelectedMeeting.groupId)
@@ -837,15 +1122,24 @@ export class MeetingService {
         : rawSelectedMeeting;
     const transcriptionJob = selectedId ? this.transcriber.getJob(selectedId) : null;
     const backgroundAgentJob = selectedId ? this._serializeBgJob(this.bgJobs.get(selectedId)) : null;
+    const livePipelineId = (recording.isRecording && recording.meetingId) || selectedId;
+    const livePipeline = livePipelineId ? this.livePipeline.getStatus(livePipelineId) : null;
     const config = loadMeetingConfig(this.pluginDataDir);
     const recentProjects = listEnrichedRecentProjects(this.pluginDataDir, resolvedProject);
     const detectedAgyCliPath = this.getCachedAgyCli({ force: refreshEnv });
     const env = this.recorder.checkEnvironment({ force: refreshEnv });
     const uiConfig = redactMeetingConfigForUi(config, this.pluginDataDir);
+    const standalone = isStandaloneMode();
 
     return {
       projectPath: resolvedProject,
       generatedAt: new Date().toISOString(),
+      runtime: {
+        mode: standalone ? 'standalone' : 'mcp',
+        defaultLibraryPath: standalone ? getDefaultStandaloneLibraryDir() : null,
+        keychainManaged: isKeychainManagedMode(),
+        whisperDownload: this.whisperDownloader.getStatus(),
+      },
       environment: {
         ...env,
         pdfReady: true,
@@ -864,6 +1158,7 @@ export class MeetingService {
       recording,
       transcriptionJob,
       backgroundAgentJob,
+      livePipeline,
       groups,
       meetings,
       selectedMeeting,
@@ -936,6 +1231,7 @@ export class MeetingService {
         segments: Array.isArray(toolArgs.segments) ? toolArgs.segments : [],
         rawMarkdown: toolArgs.rawMarkdown || '',
         append: Boolean(toolArgs.append),
+        preserveExisting: Boolean(toolArgs.preserveExisting),
         sessionIndex: toolArgs.sessionIndex,
         chunkIndices: Array.isArray(toolArgs.chunkIndices) ? toolArgs.chunkIndices : undefined,
       });
@@ -952,32 +1248,38 @@ export class MeetingService {
 
     if (toolName === 'meeting_save_summary') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const stage = toolArgs.stage === 'live_draft' ? 'live_draft' : 'final';
       let updated = saveSummary(projectPath, toolArgs.meetingId, {
         template: toolArgs.template,
         markdown: toolArgs.markdown,
         decisions: toolArgs.decisions,
         actionItems: toolArgs.actionItems,
+        stage,
       });
 
       const config = loadMeetingConfig(this.pluginDataDir);
       let pdfNote = '';
-      try {
-        const pdfRes = await generateMeetingPdf({
-          projectPath,
-          meetingId: toolArgs.meetingId,
-          branding: {
-            pdfOrgName: config.pdfOrgName,
-            pdfLogoPath: config.pdfLogoPath,
-            pdfFooterText: config.pdfFooterText,
-          },
-          includeTranscript: false,
-        });
-        updated = pdfRes.meeting;
-        pdfNote = ` Auto-generated PDF report at ${pdfRes.pdfPath}.`;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        updated = getMeeting(projectPath, toolArgs.meetingId, { includeContent: true }) || updated;
-        pdfNote = ` (PDF auto-export skipped: ${errMsg})`;
+      if (stage === 'live_draft') {
+        pdfNote = ' (Live draft saved — PDF report will be generated on Final Polish).';
+      } else {
+        try {
+          const pdfRes = await generateMeetingPdf({
+            projectPath,
+            meetingId: toolArgs.meetingId,
+            branding: {
+              pdfOrgName: config.pdfOrgName,
+              pdfLogoPath: config.pdfLogoPath,
+              pdfFooterText: config.pdfFooterText,
+            },
+            includeTranscript: false,
+          });
+          updated = pdfRes.meeting;
+          pdfNote = ` Auto-generated PDF report at ${pdfRes.pdfPath}.`;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          updated = getMeeting(projectPath, toolArgs.meetingId, { includeContent: true }) || updated;
+          pdfNote = ` (PDF auto-export skipped: ${errMsg})`;
+        }
       }
 
       return {
@@ -994,29 +1296,49 @@ export class MeetingService {
     if (toolName === 'meeting_export_pdf') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       const config = loadMeetingConfig(this.pluginDataDir);
-      const pdfRes = await generateMeetingPdf({
-        projectPath,
-        meetingId: toolArgs.meetingId,
-        branding: {
-          pdfOrgName: config.pdfOrgName,
-          pdfLogoPath: config.pdfLogoPath,
-          pdfFooterText: config.pdfFooterText,
-        },
-        includeTranscript: Boolean(toolArgs.includeTranscript),
-      });
+      const kind = toolArgs.kind === 'transcript' ? 'transcript' : 'report';
+      const branding = {
+        pdfOrgName: config.pdfOrgName,
+        pdfLogoPath: config.pdfLogoPath,
+        pdfFooterText: config.pdfFooterText,
+      };
+      const pdfRes =
+        kind === 'transcript'
+          ? await generateTranscriptPdf({
+              projectPath,
+              meetingId: toolArgs.meetingId,
+              branding,
+            })
+          : await generateMeetingPdf({
+              projectPath,
+              meetingId: toolArgs.meetingId,
+              branding,
+              includeTranscript: Boolean(toolArgs.includeTranscript),
+            });
       const warnText =
         Array.isArray(pdfRes.warnings) && pdfRes.warnings.length > 0
           ? ` (Warning: ${pdfRes.warnings.join('; ')})`
           : '';
+      const label =
+        kind === 'transcript'
+          ? 'Exported transcript PDF'
+          : 'Exported PDF report';
+      const detailSuffix =
+        kind === 'transcript'
+          ? ', full transcript'
+          : pdfRes.includeTranscript
+            ? ', with full transcript appendix'
+            : '';
       return {
         content: [
           {
             type: 'text',
-            text: `Exported PDF report to ${pdfRes.pdfPath} (${Math.round(pdfRes.sizeBytes / 1024)} KB${pdfRes.includeTranscript ? ', with full transcript appendix' : ''}).${warnText}`,
+            text: `${label} to ${pdfRes.pdfPath} (${Math.round(pdfRes.sizeBytes / 1024)} KB${detailSuffix}).${warnText}`,
           },
         ],
         structuredContent: {
           pdfPath: pdfRes.pdfPath,
+          kind,
           sizeBytes: pdfRes.sizeBytes,
           updatedAt: pdfRes.updatedAt,
           includeTranscript: pdfRes.includeTranscript,
@@ -1057,20 +1379,98 @@ export class MeetingService {
     if (toolName === 'app_meeting_start_recording') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       const config = loadMeetingConfig(this.pluginDataDir);
+      const liveMode =
+        typeof toolArgs.liveMode === 'boolean'
+          ? toolArgs.liveMode
+          : Boolean(config.liveModeEnabled);
+      const speedPreset =
+        typeof toolArgs.liveSpeedPreset === 'string' && toolArgs.liveSpeedPreset.trim()
+          ? toolArgs.liveSpeedPreset.trim()
+          : config.liveSpeedPreset || 'fast';
+      const configPatch = {};
+      if (typeof toolArgs.liveMode === 'boolean' && toolArgs.liveMode !== Boolean(config.liveModeEnabled)) {
+        configPatch.liveModeEnabled = toolArgs.liveMode;
+      }
+      if (
+        typeof toolArgs.liveSpeedPreset === 'string' &&
+        toolArgs.liveSpeedPreset !== config.liveSpeedPreset
+      ) {
+        configPatch.liveSpeedPreset = toolArgs.liveSpeedPreset;
+      }
+      if (Object.keys(configPatch).length > 0) {
+        try {
+          saveMeetingConfig(this.pluginDataDir, configPatch);
+        } catch {
+          // ignore preference persistence failure
+        }
+      }
+
+      const effectiveConfig = loadMeetingConfig(this.pluginDataDir);
+      const chosenEngine = toolArgs.engine || effectiveConfig.defaultEngine || 'antigravity_native';
+      let effectiveChunkSeconds = toolArgs.chunkSeconds || effectiveConfig.chunkSeconds;
+      if (liveMode && !toolArgs.chunkSeconds) {
+        const previewPairing = resolveLiveEnginePairing({
+          config: effectiveConfig,
+          pluginDataDir: this.pluginDataDir,
+          agyCliPath: this.getCachedAgyCli({ force: false }),
+          preferredEngine: chosenEngine,
+          speedPreset,
+        });
+        effectiveChunkSeconds = previewPairing.liveChunkSeconds;
+      }
+
       const result = await this.recorder.startRecording({
         projectPath,
         meetingId: toolArgs.meetingId,
         title: toolArgs.title || 'Untitled Meeting',
-        template: toolArgs.template || config.defaultTemplate,
-        source: toolArgs.source || config.defaultSource,
-        language: toolArgs.language || config.defaultLanguage,
-        chunkSeconds: toolArgs.chunkSeconds || config.chunkSeconds,
+        template: toolArgs.template || effectiveConfig.defaultTemplate,
+        source: toolArgs.source || effectiveConfig.defaultSource,
+        language: toolArgs.language || effectiveConfig.defaultLanguage,
+        chunkSeconds: effectiveChunkSeconds,
         startMicMuted: Boolean(toolArgs.startMicMuted),
+        liveMode,
         groupId: toolArgs.groupId ?? null,
       });
+
+      if (liveMode) {
+        this.livePipeline.startSession({
+          projectPath,
+          meetingId: result.meeting.id,
+          templateId: result.meeting.template || toolArgs.template || effectiveConfig.defaultTemplate,
+          language: result.meeting.language || toolArgs.language || effectiveConfig.defaultLanguage,
+          engine: chosenEngine,
+          speedPreset,
+        });
+      }
+
       const snapshot = this.buildSnapshot({ projectPath, meetingId: result.meeting.id });
       return {
-        content: [{ type: 'text', text: `Started recording "${result.meeting.title}" (round ${result.recording.sessionIndex || 1})` }],
+        content: [
+          {
+            type: 'text',
+            text: `Started recording "${result.meeting.title}" (round ${result.recording.sessionIndex || 1}${liveMode ? ', live incremental mode' : ''})`,
+          },
+        ],
+        structuredContent: snapshot,
+      };
+    }
+
+    if (toolName === 'app_meeting_set_live_processing') {
+      const projectPath = this.resolveProjectPath(toolArgs.projectPath);
+      const meetingId = toolArgs.meetingId;
+      const action = toolArgs.action;
+      if (action === 'pause') {
+        this.livePipeline.pauseSession(meetingId);
+      } else if (action === 'resume' || action === 'retry') {
+        this._agyCliCache = undefined;
+        this._agyCliCacheAt = 0;
+        this.livePipeline.resumeSession(meetingId);
+      } else {
+        throw new Error(`Unknown live processing action: ${action}`);
+      }
+      const snapshot = this.buildSnapshot({ projectPath, meetingId });
+      return {
+        content: [{ type: 'text', text: `Live processing ${action} applied for ${meetingId}` }],
         structuredContent: snapshot,
       };
     }
@@ -1211,6 +1611,12 @@ export class MeetingService {
         forceRetranscribe: Boolean(toolArgs.forceRetranscribe),
         excludeMic: Boolean(toolArgs.excludeMic),
       });
+      if (result.job?.engine === 'antigravity_native' && result.job?.agentPrompt && result.nativeMeta) {
+        this._nativePromptContexts.set(toolArgs.meetingId, {
+          prompt: result.job.agentPrompt,
+          ...result.nativeMeta,
+        });
+      }
       const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
       return {
         content: [{ type: 'text', text: result.job.message }],
@@ -1259,6 +1665,14 @@ export class MeetingService {
           mode: 'antigravity_native',
           customInstructions: toolArgs.customInstructions || '',
         });
+        this._nativePromptContexts.set(meeting.id, {
+          prompt,
+          templateId: toolArgs.template || meeting.template,
+          incremental: false,
+          excludeMic: false,
+          targetChunkIndices: (meeting.chunks || []).map((c) => c.chunkIndex),
+          customInstructions: toolArgs.customInstructions || '',
+        });
       } else {
         throw new Error(`Unknown prompt action: ${toolArgs.action}`);
       }
@@ -1286,7 +1700,10 @@ export class MeetingService {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
       if (toolArgs.meetingId) {
+        this.livePipeline.cancelSession(toolArgs.meetingId);
+        this._cleanupBgJob(toolArgs.meetingId);
         this.agyRunner.cancelJob(toolArgs.meetingId);
+        this.bgJobs.delete(toolArgs.meetingId);
       }
       const res = deleteMeetingAudio(projectPath, toolArgs.meetingId);
       const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
@@ -1300,8 +1717,11 @@ export class MeetingService {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       this.transcriber.cancelTranscription({ projectPath, meetingId: toolArgs.meetingId });
       if (toolArgs.meetingId) {
+        this.livePipeline.cancelSession(toolArgs.meetingId);
+        this._cleanupBgJob(toolArgs.meetingId);
         this.agyRunner.cancelJob(toolArgs.meetingId);
         this.bgJobs.delete(toolArgs.meetingId);
+        this._nativePromptContexts.delete(toolArgs.meetingId);
       }
       deleteMeeting(projectPath, toolArgs.meetingId);
       const keepSelectedId =
@@ -1333,6 +1753,8 @@ export class MeetingService {
       const action = toolArgs.action || 'check';
       if (action === 'request') {
         this.recorder.requestPermissions();
+      } else if (action === 'reset') {
+        this.recorder.resetPermissions();
       } else if (action === 'open_mic') {
         this.recorder.openSystemSettings('mic');
       } else if (action === 'open_screen') {
@@ -1460,21 +1882,36 @@ export class MeetingService {
     if (toolName === 'app_meeting_export_pdf') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       const config = loadMeetingConfig(this.pluginDataDir);
-      const pdfRes = await generateMeetingPdf({
-        projectPath,
-        meetingId: toolArgs.meetingId,
-        branding: {
-          pdfOrgName: config.pdfOrgName,
-          pdfLogoPath: config.pdfLogoPath,
-          pdfFooterText: config.pdfFooterText,
-        },
-        includeTranscript: Boolean(toolArgs.includeTranscript),
-      });
+      const kind = toolArgs.kind === 'transcript' ? 'transcript' : 'report';
+      const branding = {
+        pdfOrgName: config.pdfOrgName,
+        pdfLogoPath: config.pdfLogoPath,
+        pdfFooterText: config.pdfFooterText,
+      };
+      const pdfRes =
+        kind === 'transcript'
+          ? await generateTranscriptPdf({
+              projectPath,
+              meetingId: toolArgs.meetingId,
+              branding,
+            })
+          : await generateMeetingPdf({
+              projectPath,
+              meetingId: toolArgs.meetingId,
+              branding,
+              includeTranscript: Boolean(toolArgs.includeTranscript),
+            });
       const snapshot = this.buildSnapshot({ projectPath, meetingId: toolArgs.meetingId });
       return {
-        content: [{ type: 'text', text: `Exported PDF report to ${pdfRes.pdfPath}` }],
+        content: [
+          {
+            type: 'text',
+            text: `Exported ${kind === 'transcript' ? 'transcript PDF' : 'PDF report'} to ${pdfRes.pdfPath}`,
+          },
+        ],
         structuredContent: {
           pdfPath: pdfRes.pdfPath,
+          kind,
           sizeBytes: pdfRes.sizeBytes,
           updatedAt: pdfRes.updatedAt,
           includeTranscript: pdfRes.includeTranscript,
@@ -1489,14 +1926,20 @@ export class MeetingService {
     if (toolName === 'app_meeting_open_pdf') {
       const projectPath = this.resolveProjectPath(toolArgs.projectPath);
       const meeting = getMeeting(projectPath, toolArgs.meetingId, { includeContent: false });
-      if (!meeting || !meeting.pdfReportPath) {
-        throw new Error('ยังไม่พบไฟล์ report.pdf สำหรับการประชุมนี้ กรุณากดส่งออก PDF ก่อน');
+      const kind = toolArgs.kind === 'transcript' ? 'transcript' : 'report';
+      const targetPath = kind === 'transcript' ? meeting?.transcriptPdfPath : meeting?.pdfReportPath;
+      if (!meeting || !targetPath) {
+        throw new Error(
+          kind === 'transcript'
+            ? 'ยังไม่พบไฟล์ transcript.pdf สำหรับการประชุมนี้ กรุณากดส่งออก PDF บทสนทนาก่อน'
+            : 'ยังไม่พบไฟล์ report.pdf สำหรับการประชุมนี้ กรุณากดส่งออก PDF ก่อน'
+        );
       }
       const mode = toolArgs.mode === 'reveal' ? 'reveal' : 'open';
       const res =
         mode === 'reveal'
-          ? await revealFileInOs(meeting.pdfReportPath)
-          : await openFileInOs(meeting.pdfReportPath);
+          ? await revealFileInOs(targetPath)
+          : await openFileInOs(targetPath);
       if (!res.ok) {
         throw new Error(res.message || 'ไม่สามารถเปิดไฟล์ PDF ได้');
       }
@@ -1543,6 +1986,16 @@ export class MeetingService {
           typeof toolArgs.model === 'string' && toolArgs.model.trim()
             ? toolArgs.model.trim()
             : config.agyCliModel || '';
+
+        // Cancel & clean up any previous job for this meeting before planning a new one
+        this._cleanupBgJob(meeting.id);
+        this.agyRunner.cancelJob(meeting.id);
+
+        const fullMeeting = getMeeting(projectPath, meeting.id, { includeContent: true }) || meeting;
+        const nativePlan = this._resolveNativeDispatchPlan(fullMeeting, toolArgs.prompt);
+        const isBatched = Boolean(nativePlan && nativePlan.mode === 'batched');
+        const totalSteps = isBatched ? nativePlan.batchSteps.length + 1 : 1;
+
         const job = {
           meetingId: meeting.id,
           conversationId: undefined,
@@ -1553,72 +2006,250 @@ export class MeetingService {
           logs: [],
           baselineSummaryUpdatedAt,
           startedAt: Date.now(),
+          maxDurationMs: Math.min(60 * 60 * 1000, BG_JOB_TIMEOUT_MS * totalSteps),
           status: 'running',
           runState: 'RUN_STATE_RUNNING',
           needsAuth: false,
           idleChecks: 0,
+          cancelled: false,
+          cleanupPrep: nativePlan?.cleanup || null,
           error: null,
         };
         this.bgJobs.set(meeting.id, job);
 
-        const startedInfo = this.agyRunner.startJob({
-          meetingId: meeting.id,
-          projectPath,
-          prompt: toolArgs.prompt,
-          model: agyModel,
-          binaryPath: detectedAgyCli,
-          onProgress: (msg) => {
-            if (this.bgJobs.get(meeting.id) === job && job.status === 'running') {
-              job.progressMessage = msg;
-            }
-          },
-          onLog: (entry) => {
-            if (this.bgJobs.get(meeting.id) === job) {
-              this._appendBgJobLog(job, entry);
-            }
-          },
-          onExit: (res) => {
-            if (this.bgJobs.get(meeting.id) !== job) return;
-            if (res.cancelled) {
-              this.bgJobs.delete(meeting.id);
-              return;
-            }
-            let latestSummaryUpdatedAt = null;
+        const releasePrep = () => {
+          if (typeof job.cleanupPrep === 'function') {
+            const fn = job.cleanupPrep;
+            job.cleanupPrep = null;
             try {
-              const latest = getMeeting(projectPath, meeting.id, { includeContent: false });
-              latestSummaryUpdatedAt = latest?.summaryUpdatedAt || null;
+              fn();
             } catch {
-              // ignore disk read error on exit
+              // ignore cleanup errors
             }
-            if (latestSummaryUpdatedAt && latestSummaryUpdatedAt !== job.baselineSummaryUpdatedAt) {
-              this.bgJobs.delete(meeting.id);
-              return;
+          }
+        };
+
+        const finishWithSummaryCheck = (res) => {
+          releasePrep();
+          if (this.bgJobs.get(meeting.id) !== job) return;
+          if (res.cancelled || job.cancelled) {
+            this.bgJobs.delete(meeting.id);
+            return;
+          }
+          let latestSummaryUpdatedAt = null;
+          try {
+            const latest = getMeeting(projectPath, meeting.id, { includeContent: false });
+            latestSummaryUpdatedAt = latest?.summaryUpdatedAt || null;
+          } catch {
+            // ignore disk read error on exit
+          }
+          if (latestSummaryUpdatedAt && latestSummaryUpdatedAt !== job.baselineSummaryUpdatedAt) {
+            this.bgJobs.delete(meeting.id);
+            return;
+          }
+          job.status = 'stopped';
+          job.runState = 'RUN_STATE_IDLE';
+          job.needsAuth = Boolean(res.needsAuth);
+          job.error = this._formatAgyStopError(res);
+          this._appendBgJobLog(job, {
+            level: 'error',
+            message: job.error,
+          });
+        };
+
+        let startedInfo;
+        try {
+          if (!isBatched) {
+            if (nativePlan?.compacted) {
+              this._appendBgJobLog(job, {
+                level: 'info',
+                message: `บีบอัดไฟล์เสียงให้เหมาะสมกับขีดจำกัดสื่อ (${formatBytesMb(nativePlan.totalRawBytes)} → ${formatBytesMb(nativePlan.preparedTotalBytes)})`,
+              });
             }
-            job.status = 'stopped';
-            job.runState = 'RUN_STATE_IDLE';
-            job.needsAuth = Boolean(res.needsAuth);
-            if (res.timedOut) {
-              job.error =
-                'Antigravity CLI (agy) ใช้เวลานานเกินกำหนดโดยยังไม่ได้บันทึกสรุป — สามารถกดลองใหม่ได้';
-            } else if (res.needsAuth) {
-              job.error =
-                'Antigravity CLI (agy) ยังไม่ได้ล็อกอิน — กดปุ่ม "ล็อกอิน agy" เพื่อเข้าสู่ระบบครั้งเดียว แล้วลองใหม่';
-            } else if (res.needsMcpPermission) {
-              job.error =
-                'Antigravity CLI (agy) ถูกปฏิเสธสิทธิ์เรียก MCP ในโหมด headless — เพิ่ม "mcp(along-meeting_meeting/*)" ใน permissions.allow ของ ~/.gemini/antigravity-cli/settings.json (หรืออัปเดต agy CLI เป็นรุ่นล่าสุด) แล้วลองใหม่';
-            } else if (res.error) {
-              const shortErr = String(res.error).replace(/\s+/g, ' ').slice(0, 260);
-              job.error = `Antigravity CLI (agy) หยุดทำงานก่อนบันทึกสรุป: ${shortErr}`;
-            } else {
-              job.error =
-                'Antigravity CLI (agy) ทำงานเสร็จแล้วแต่ยังไม่พบสรุปประชุมใหม่ — ตรวจสอบว่าเชื่อมปลั๊กอิน along-meeting แล้วหรือกดลองใหม่';
-            }
-            this._appendBgJobLog(job, {
-              level: 'error',
-              message: job.error,
+            const effectivePrompt = nativePlan?.singlePrompt || toolArgs.prompt;
+            startedInfo = this.agyRunner.startJob({
+              meetingId: meeting.id,
+              projectPath,
+              prompt: effectivePrompt,
+              model: agyModel,
+              binaryPath: detectedAgyCli,
+              onProgress: (msg) => {
+                if (this.bgJobs.get(meeting.id) === job && job.status === 'running') {
+                  job.progressMessage = msg;
+                }
+              },
+              onLog: (entry) => {
+                if (this.bgJobs.get(meeting.id) === job) {
+                  this._appendBgJobLog(job, entry);
+                }
+              },
+              onExit: finishWithSummaryCheck,
             });
-          },
-        });
+          } else {
+            const prepNote = nativePlan.usedPreparedFiles
+              ? ` (ปรับขนาด/แบ่งส่วนเป็น ${formatBytesMb(nativePlan.preparedTotalBytes)})`
+              : '';
+            this._appendBgJobLog(job, {
+              level: 'info',
+              message: `ไฟล์เสียงมีขนาดรวม ${formatBytesMb(nativePlan.totalRawBytes)}${prepNote} — แบ่งประมวลผลอัตโนมัติเป็น ${nativePlan.batchSteps.length} รอบถอดเสียง + 1 รอบสรุปรวม เพื่อไม่เกินขีดจำกัดสื่อ 24 MB ของ Antigravity`,
+            });
+
+            const formatBatchRange = (step) => {
+              const chunks = step.chunkIndicesInBatch || [];
+              if (chunks.length === 0) return `${step.entries.length} ไฟล์`;
+              if (chunks.length === 1) {
+                const firstPart = step.entries[0];
+                const lastPart = step.entries[step.entries.length - 1];
+                if (firstPart?.partCount > 1) {
+                  return `Chunk #${chunks[0]} (ส่วนที่ ${firstPart.partIndex}–${lastPart.partIndex}/${firstPart.partCount})`;
+                }
+                return `Chunk #${chunks[0]}`;
+              }
+              return `Chunk #${chunks[0]}–#${chunks[chunks.length - 1]}`;
+            };
+
+            const runPipelineStep = (stepIdx) => {
+              if (job.cancelled || this.bgJobs.get(meeting.id) !== job) {
+                releasePrep();
+                return null;
+              }
+
+              if (stepIdx < nativePlan.batchSteps.length) {
+                const step = nativePlan.batchSteps[stepIdx];
+                const rangeLabel = formatBatchRange(step);
+                const batchHeader = `รอบถอดเสียง ${step.batchIndex}/${step.totalBatches} (${rangeLabel}, ${formatBytesMb(step.totalBytes)})`;
+
+                let stepBaselineTranscriptUpdatedAt = null;
+                let stepBaselineSegmentCount = 0;
+                let stepBaselineChunkKey = '[]';
+                try {
+                  const snapBefore = getMeeting(projectPath, meeting.id, { includeContent: true });
+                  stepBaselineTranscriptUpdatedAt = snapBefore?.transcriptUpdatedAt || null;
+                  stepBaselineSegmentCount = Array.isArray(snapBefore?.transcriptSegments)
+                    ? snapBefore.transcriptSegments.length
+                    : 0;
+                  stepBaselineChunkKey = JSON.stringify(snapBefore?.transcribedChunkIndices || []);
+                } catch {
+                  // ignore
+                }
+
+                job.progressMessage = `${batchHeader} — กำลังเริ่มต้น...`;
+                this._appendBgJobLog(job, {
+                  level: 'step',
+                  message: `เริ่ม${batchHeader}`,
+                });
+
+                return this.agyRunner.startJob({
+                  meetingId: meeting.id,
+                  projectPath,
+                  prompt: step.prompt,
+                  model: agyModel,
+                  binaryPath: detectedAgyCli,
+                  onProgress: (msg) => {
+                    if (this.bgJobs.get(meeting.id) === job && job.status === 'running') {
+                      job.progressMessage = `รอบ ${step.batchIndex}/${step.totalBatches}: ${msg}`;
+                    }
+                  },
+                  onLog: (entry) => {
+                    if (this.bgJobs.get(meeting.id) === job) {
+                      this._appendBgJobLog(job, entry);
+                    }
+                  },
+                  onExit: (res) => {
+                    if (this.bgJobs.get(meeting.id) !== job || res.cancelled || job.cancelled) {
+                      releasePrep();
+                      if (this.bgJobs.get(meeting.id) === job) {
+                        this.bgJobs.delete(meeting.id);
+                      }
+                      return;
+                    }
+
+                    let transcriptAdvanced = false;
+                    try {
+                      const snapAfter = getMeeting(projectPath, meeting.id, { includeContent: true });
+                      const afterUpdatedAt = snapAfter?.transcriptUpdatedAt || null;
+                      const afterSegCount = Array.isArray(snapAfter?.transcriptSegments)
+                        ? snapAfter.transcriptSegments.length
+                        : 0;
+                      const afterChunkKey = JSON.stringify(snapAfter?.transcribedChunkIndices || []);
+                      transcriptAdvanced = Boolean(
+                        (afterUpdatedAt && afterUpdatedAt !== stepBaselineTranscriptUpdatedAt) ||
+                          afterSegCount !== stepBaselineSegmentCount ||
+                          afterChunkKey !== stepBaselineChunkKey
+                      );
+                    } catch {
+                      // ignore
+                    }
+
+                    if (transcriptAdvanced) {
+                      this._appendBgJobLog(job, {
+                        level: 'info',
+                        message: `ถอดเสียงรอบที่ ${step.batchIndex}/${step.totalBatches} สำเร็จ — กำลังไปขั้นตอนถัดไป`,
+                      });
+                      runPipelineStep(stepIdx + 1);
+                      return;
+                    }
+
+                    releasePrep();
+                    job.status = 'stopped';
+                    job.runState = 'RUN_STATE_IDLE';
+                    job.needsAuth = Boolean(res.needsAuth);
+                    job.error = this._formatAgyStopError(res, {
+                      phase: 'transcribe_batch',
+                      batchIndex: step.batchIndex,
+                      totalBatches: step.totalBatches,
+                    });
+                    this._appendBgJobLog(job, {
+                      level: 'error',
+                      message: job.error,
+                    });
+                  },
+                });
+              }
+
+              // Final step: summarize purely from saved transcript.md (0 bytes inline media)
+              const latestMeeting = getMeeting(projectPath, meeting.id, { includeContent: true }) || fullMeeting;
+              const summaryPrompt = buildAgentSummaryPrompt({
+                meeting: latestMeeting,
+                templateId: nativePlan.templateId,
+                mode: 'from_transcript',
+                customInstructions: nativePlan.customInstructions || '',
+              });
+              job.progressMessage = 'ขั้นตอนสุดท้าย: กำลังสรุปรายงานการประชุมจากบทสนทนาทั้งหมด...';
+              this._appendBgJobLog(job, {
+                level: 'step',
+                message: 'ขั้นตอนสุดท้าย: กำลังสรุปรายงานการประชุมจาก transcript.md (ไม่โหลดไฟล์เสียงซ้ำ)...',
+              });
+
+              return this.agyRunner.startJob({
+                meetingId: meeting.id,
+                projectPath,
+                prompt: summaryPrompt,
+                model: agyModel,
+                binaryPath: detectedAgyCli,
+                onProgress: (msg) => {
+                  if (this.bgJobs.get(meeting.id) === job && job.status === 'running') {
+                    job.progressMessage = `สรุปรายงาน: ${msg}`;
+                  }
+                },
+                onLog: (entry) => {
+                  if (this.bgJobs.get(meeting.id) === job) {
+                    this._appendBgJobLog(job, entry);
+                  }
+                },
+                onExit: finishWithSummaryCheck,
+              });
+            };
+
+            startedInfo = runPipelineStep(0) || { pid: null, model: agyModel || 'default', cwd: projectPath };
+          }
+        } catch (err) {
+          releasePrep();
+          if (this.bgJobs.get(meeting.id) === job) {
+            this.bgJobs.delete(meeting.id);
+          }
+          throw err;
+        }
 
         return {
           content: [
@@ -1772,6 +2403,7 @@ export class MeetingService {
 
       let killedProcess = false;
       if (toolArgs.meetingId) {
+        this._cleanupBgJob(toolArgs.meetingId);
         const agyCancel = this.agyRunner.cancelJob(toolArgs.meetingId);
         killedProcess = Boolean(agyCancel.killedProcess);
         this.bgJobs.delete(toolArgs.meetingId);
@@ -1818,6 +2450,47 @@ export class MeetingService {
           deleteError,
           snapshot,
         },
+      };
+    }
+
+    if (toolName === 'app_meeting_download_whisper_model') {
+      const action = String(toolArgs.action || 'status').trim();
+      if (action === 'start') {
+        this.whisperDownloader.start();
+      } else if (action === 'cancel') {
+        this.whisperDownloader.cancel();
+      }
+      this.recorder.invalidateEnvironmentCache();
+      const snapshot = this.buildSnapshot({
+        projectPath: toolArgs.projectPath,
+        meetingId: toolArgs.meetingId,
+        refreshEnv: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Whisper model download status: ${snapshot.runtime.whisperDownload.state} (${snapshot.runtime.whisperDownload.percent}%)`,
+          },
+        ],
+        structuredContent: snapshot,
+      };
+    }
+
+    if (toolName === 'app_meeting_set_runtime_secret') {
+      if (typeof toolArgs.geminiApiKey === 'string') {
+        const clean = toolArgs.geminiApiKey.trim();
+        if (clean) {
+          process.env.GEMINI_API_KEY = clean;
+        } else {
+          delete process.env.GEMINI_API_KEY;
+        }
+      }
+      this.recorder.invalidateEnvironmentCache();
+      const snapshot = this.buildSnapshot({ refreshEnv: true });
+      return {
+        content: [{ type: 'text', text: 'Runtime secret updated.' }],
+        structuredContent: snapshot,
       };
     }
 

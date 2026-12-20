@@ -1,5 +1,8 @@
 node_modules/
 apps/meeting-studio/node_modules/
+apps/macos-app/.build/
+.build-cache/
+dist/
 scripts/meeting/bin/*
 !scripts/meeting/bin/meeting-audio-capture
 !scripts/meeting/bin/meeting-audio-capture-win-x64.exe

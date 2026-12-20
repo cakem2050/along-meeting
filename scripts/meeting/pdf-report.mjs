@@ -8,6 +8,7 @@ import {
   formatTimestamp,
   getMeeting,
   recordPdfReportState,
+  recordTranscriptPdfState,
 } from './meeting-store.mjs';
 import pdfmake from './vendor/pdf-engine.mjs';
 
@@ -21,7 +22,9 @@ const ALLOWED_RASTER_LOGO_MIMES = {
   '.jpeg': 'image/jpeg',
 };
 
-const FONTS_DIR = path.join(REPO_ROOT, 'assets', 'fonts');
+const FONTS_DIR = process.env.ALONG_MEETING_FONTS_DIR
+  ? path.resolve(process.env.ALONG_MEETING_FONTS_DIR)
+  : path.join(REPO_ROOT, 'assets', 'fonts');
 const FONT_MAIN = 'IBMPlexSansThai';
 const FONT_SEMI = 'IBMPlexSansThaiSemi';
 const FONT_MONO = 'IBMPlexMono';
@@ -902,7 +905,16 @@ function buildDecisionCircleBadge(num) {
   };
 }
 
-function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsText, logoAsset }) {
+function buildHeaderCard({
+  meeting,
+  orgName,
+  templateShortLabel,
+  participantsText,
+  logoAsset,
+  defaultBrandLabel = 'Along Meeting · Meeting Report',
+  updatedLabel = 'อัปเดตสรุปล่าสุด',
+  updatedValue = null,
+}) {
   const brandLeftCols = [];
   if (logoAsset?.ok && logoAsset.kind === 'image') {
     brandLeftCols.push({
@@ -920,7 +932,7 @@ function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsTex
     });
   }
   brandLeftCols.push({
-    text: segmentThaiText((orgName || 'Along Meeting · Meeting Report').toUpperCase()),
+    text: segmentThaiText((orgName || defaultBrandLabel).toUpperCase()),
     font: FONT_SEMI,
     fontSize: 8.2,
     bold: true,
@@ -945,6 +957,8 @@ function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsTex
       },
     ],
   });
+
+  const resolvedUpdated = updatedValue || formatThaiDateTime(meeting.summaryUpdatedAt || meeting.updatedAt);
 
   return {
     margin: [0, 0, 0, 12],
@@ -996,7 +1010,7 @@ function buildHeaderCard({ meeting, orgName, templateShortLabel, participantsTex
                 columns: [
                   metaCell('วันที่ประชุม', formatThaiDateTime(meeting.createdAt)),
                   metaCell('ระยะเวลา', formatDurationHuman(meeting.durationSec)),
-                  metaCell('อัปเดตสรุปล่าสุด', formatThaiDateTime(meeting.summaryUpdatedAt || meeting.updatedAt)),
+                  metaCell(updatedLabel, resolvedUpdated),
                 ],
                 columnGap: 10,
                 margin: [0, 0, 0, 7],
@@ -1540,6 +1554,258 @@ function filterDuplicateBookmarkLines(bodyLines, bookmarks) {
   });
 }
 
+function buildTranscriptDialogueNodes(meeting) {
+  const speakersMap = meeting.speakers || {};
+  const segments = Array.isArray(meeting.transcriptSegments) ? meeting.transcriptSegments : [];
+  if (segments.length === 0) {
+    if (meeting.transcriptMarkdown && meeting.transcriptMarkdown.trim()) {
+      return markdownToPdfNodes(meeting.transcriptMarkdown, { stripFirstH1: true });
+    }
+    return [{ text: segmentThaiText('ไม่มีเนื้อหาบทสนทนา'), color: COLOR_SLATE_400, margin: [0, 0, 0, 8] }];
+  }
+
+  const sessions = Array.isArray(meeting.sessions) ? meeting.sessions : [];
+  const sessionMap = new Map(sessions.map((s) => [s.sessionIndex || 1, s]));
+  const distinctSessions = new Set(segments.map((s) => s.sessionIndex || 1));
+  const isMultiRound = sessions.length > 1 || distinctSessions.size > 1;
+
+  const nodes = [];
+  let lastSession = null;
+
+  segments.forEach((seg) => {
+    const sIdx = seg.sessionIndex || 1;
+    if (isMultiRound && sIdx !== lastSession) {
+      const sess = sessionMap.get(sIdx);
+      const parts = [`รอบที่ ${sIdx}`];
+      if (sess?.recordedAt) parts.push(formatThaiDateTime(sess.recordedAt));
+      if (sess?.durationSec > 0) parts.push(formatDurationHuman(sess.durationSec));
+      nodes.push({
+        margin: [0, lastSession === null ? 2 : 10, 0, 6],
+        unbreakable: true,
+        stack: [
+          {
+            text: segmentThaiText(parts.join(' · ')),
+            font: FONT_SEMI,
+            fontSize: 8.5,
+            bold: true,
+            color: COLOR_SLATE_700,
+            margin: [0, 0, 0, 3],
+          },
+          {
+            canvas: [
+              {
+                type: 'line',
+                x1: 0,
+                y1: 0,
+                x2: 511,
+                y2: 0,
+                lineWidth: 0.65,
+                lineColor: COLOR_SLATE_200,
+              },
+            ],
+          },
+        ],
+      });
+      lastSession = sIdx;
+    }
+
+    const speakerLabel = speakersMap[seg.speakerKey] || seg.speakerKey || 'Speaker';
+    const ts = `${formatTimestamp(seg.startSec)} - ${formatTimestamp(seg.endSec)}`;
+    nodes.push({
+      margin: [0, 0, 0, 5],
+      unbreakable: true,
+      stack: [
+        {
+          columns: [
+            {
+              width: 'auto',
+              ...buildPillBadge(ts, {
+                bg: COLOR_SLATE_100,
+                color: COLOR_SLATE_700,
+                border: COLOR_SLATE_200,
+                font: FONT_MONO,
+                fontSize: 7.2,
+              }),
+            },
+            {
+              width: '*',
+              text: segmentThaiText(speakerLabel),
+              font: FONT_SEMI,
+              fontSize: 8.4,
+              bold: true,
+              color: COLOR_SLATE_900,
+              margin: [6, 1.5, 0, 0],
+            },
+          ],
+          margin: [0, 0, 0, 2],
+        },
+        {
+          text: segmentThaiText(seg.text || ''),
+          fontSize: 8.8,
+          color: COLOR_SLATE_700,
+          margin: [2, 0, 0, 4],
+        },
+        {
+          canvas: [
+            {
+              type: 'line',
+              x1: 0,
+              y1: 0,
+              x2: 511,
+              y2: 0,
+              lineWidth: 0.45,
+              lineColor: COLOR_SLATE_100,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  return nodes;
+}
+
+function buildPageHeaderFooter({ orgName, title, footerText }) {
+  const headerLeft = segmentThaiText(truncateText(orgName || 'Along Meeting', 42));
+  const headerRight = segmentThaiText(truncateText(title || 'Meeting Report', 54));
+  const footerLeft = segmentThaiText(
+    truncateText(footerText || `สร้างเมื่อ ${formatThaiDateTime(new Date().toISOString())}`, 72)
+  );
+
+  return {
+    header: (currentPage) => {
+      if (currentPage === 1) return null;
+      return {
+        margin: [42, 18, 42, 0],
+        stack: [
+          {
+            columns: [
+              { text: headerLeft, fontSize: 7.8, color: COLOR_SLATE_500 },
+              { text: headerRight, fontSize: 7.8, color: COLOR_SLATE_500, alignment: 'right' },
+            ],
+            margin: [0, 0, 0, 4],
+          },
+          {
+            canvas: [
+              { type: 'line', x1: 0, y1: 0, x2: 511, y2: 0, lineWidth: 0.5, lineColor: COLOR_SLATE_200 },
+            ],
+          },
+        ],
+      };
+    },
+    footer: (currentPage, pageCount) => ({
+      margin: [42, 10, 42, 0],
+      stack: [
+        {
+          canvas: [
+            { type: 'line', x1: 0, y1: 0, x2: 511, y2: 0, lineWidth: 0.5, lineColor: COLOR_SLATE_200 },
+          ],
+          margin: [0, 0, 0, 5],
+        },
+        {
+          columns: [
+            { text: footerLeft, fontSize: 7.8, color: COLOR_SLATE_500 },
+            {
+              text: `หน้า ${currentPage} / ${pageCount}`,
+              font: FONT_SEMI,
+              fontSize: 7.8,
+              bold: true,
+              color: COLOR_SLATE_600,
+              alignment: 'right',
+            },
+          ],
+        },
+      ],
+    }),
+  };
+}
+
+/**
+ * Build a standalone Executive A4 PDF document definition for a meeting transcript (transcript.pdf).
+ */
+export function buildTranscriptDocDefinition({
+  meeting,
+  branding = {},
+  logoAsset = null,
+} = {}) {
+  const orgName = String(branding?.pdfOrgName || '').trim();
+  const footerText = String(branding?.pdfFooterText || '').trim();
+
+  const speakersMap = meeting.speakers || {};
+  const segments = Array.isArray(meeting.transcriptSegments) ? meeting.transcriptSegments : [];
+  const usedSpeakerKeys = new Set(segments.map((s) => s.speakerKey).filter(Boolean));
+  const speakerKeysToShow = usedSpeakerKeys.size > 0 ? [...usedSpeakerKeys] : Object.keys(speakersMap);
+  const participantLabels = [
+    ...new Set(
+      speakerKeysToShow
+        .map((key) => speakersMap[key] || key)
+        .filter((v) => typeof v === 'string' && v.trim())
+    ),
+  ];
+  const participantsText = participantLabels.length > 0 ? participantLabels.join(', ') : '—';
+
+  const bookmarks = Array.isArray(meeting.bookmarks) ? meeting.bookmarks : [];
+  const content = [];
+
+  content.push(
+    buildHeaderCard({
+      meeting,
+      orgName,
+      templateShortLabel: 'บทสนทนาฉบับเต็ม',
+      participantsText,
+      logoAsset,
+      defaultBrandLabel: 'Along Meeting · Full Transcript',
+      updatedLabel: 'อัปเดตบทสนทนาล่าสุด',
+      updatedValue: formatThaiDateTime(
+        meeting.speakersUpdatedAt && meeting.transcriptUpdatedAt
+          ? meeting.speakersUpdatedAt > meeting.transcriptUpdatedAt
+            ? meeting.speakersUpdatedAt
+            : meeting.transcriptUpdatedAt
+          : meeting.transcriptUpdatedAt || meeting.speakersUpdatedAt || meeting.updatedAt
+      ),
+    })
+  );
+
+  if (bookmarks.length > 0) {
+    content.push(buildSectionHeading('BOOKMARKS & LIVE NOTES', `โน้ตสำคัญระหว่างประชุม (${bookmarks.length})`));
+    content.push(buildBookmarksTable(bookmarks));
+  }
+
+  content.push(
+    buildSectionHeading(
+      'FULL TRANSCRIPT',
+      segments.length > 0 ? `บทสนทนาฉบับเต็ม (${segments.length} ช่วง)` : 'บทสนทนาฉบับเต็ม'
+    )
+  );
+  content.push(...buildTranscriptDialogueNodes(meeting));
+
+  const { header, footer } = buildPageHeaderFooter({
+    orgName,
+    title: meeting.title || 'Meeting Transcript',
+    footerText,
+  });
+
+  return {
+    pageSize: 'A4',
+    pageMargins: [42, 46, 42, 46],
+    info: {
+      title: sanitizePdfText(`${meeting.title || 'Meeting'} — Full Transcript`),
+      author: sanitizePdfText(orgName || 'Along Meeting'),
+      creator: 'Along Meeting',
+      producer: PDF_ENGINE_DISPLAY_NAME,
+    },
+    defaultStyle: {
+      font: FONT_MAIN,
+      fontSize: 9.5,
+      lineHeight: 1.32,
+      color: COLOR_SLATE_900,
+    },
+    header,
+    footer,
+    content,
+  };
+}
+
 /**
  * Build a complete pdfmake Executive A4 document definition for a meeting report.
  */
@@ -1695,64 +1961,7 @@ export function buildReportDocDefinition({
     appendixHeading.pageBreak = 'before';
     appendixHeading.margin = [0, 0, 0, 8];
     content.push(appendixHeading);
-
-    if (segments.length > 0) {
-      segments.forEach((seg) => {
-        const speakerLabel = speakersMap[seg.speakerKey] || seg.speakerKey || 'Speaker';
-        const ts = `${formatTimestamp(seg.startSec)} - ${formatTimestamp(seg.endSec)}`;
-        content.push({
-          margin: [0, 0, 0, 5],
-          unbreakable: true,
-          stack: [
-            {
-              columns: [
-                {
-                  width: 'auto',
-                  ...buildPillBadge(ts, {
-                    bg: COLOR_SLATE_100,
-                    color: COLOR_SLATE_700,
-                    border: COLOR_SLATE_200,
-                    font: FONT_MONO,
-                    fontSize: 7.2,
-                  }),
-                },
-                {
-                  width: '*',
-                  text: segmentThaiText(speakerLabel),
-                  font: FONT_SEMI,
-                  fontSize: 8.4,
-                  bold: true,
-                  color: COLOR_SLATE_900,
-                  margin: [6, 1.5, 0, 0],
-                },
-              ],
-              margin: [0, 0, 0, 2],
-            },
-            {
-              text: segmentThaiText(seg.text || ''),
-              fontSize: 8.8,
-              color: COLOR_SLATE_700,
-              margin: [2, 0, 0, 4],
-            },
-            {
-              canvas: [
-                {
-                  type: 'line',
-                  x1: 0,
-                  y1: 0,
-                  x2: 511,
-                  y2: 0,
-                  lineWidth: 0.45,
-                  lineColor: COLOR_SLATE_100,
-                },
-              ],
-            },
-          ],
-        });
-      });
-    } else {
-      content.push(...markdownToPdfNodes(meeting.transcriptMarkdown, { stripFirstH1: true }));
-    }
+    content.push(...buildTranscriptDialogueNodes(meeting));
   }
 
   return {
@@ -1911,6 +2120,7 @@ export async function generateMeetingPdf({
 
     return {
       pdfPath,
+      kind: 'report',
       sizeBytes: stat.size,
       updatedAt,
       includeTranscript: Boolean(includeTranscript),
@@ -1923,6 +2133,118 @@ export async function generateMeetingPdf({
     const message = err instanceof Error ? err.message : String(err);
     try {
       recordPdfReportState(projectPath, meetingId, { error: message });
+    } catch {
+      // ignore metadata write errors
+    }
+    throw err;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function generateTranscriptPdf({
+  projectPath,
+  meetingId,
+  branding = {},
+  renderPdfFn = defaultRenderPdf,
+} = {}) {
+  const meeting = getMeeting(projectPath, meetingId, { includeContent: true });
+  if (!meeting) {
+    throw new Error(`Meeting not found: ${meetingId}`);
+  }
+  const hasStructuredSegments =
+    Array.isArray(meeting.transcriptSegments) && meeting.transcriptSegments.length > 0;
+  const hasRawTranscript = Boolean(String(meeting.transcriptMarkdown || '').trim());
+  if (!meeting.hasTranscript && !hasStructuredSegments && !hasRawTranscript) {
+    throw new Error('ยังไม่มีบทสนทนา (transcript.md) สำหรับสร้างไฟล์ PDF');
+  }
+
+  ensureMeetingsGitignore(projectPath);
+
+  const warnings = [];
+  let logoAsset = loadLogoAsset(branding?.pdfLogoPath || '');
+  if (logoAsset.warning) {
+    warnings.push(logoAsset.warning);
+  }
+
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const pdfPath = path.join(meeting.meetingDir, 'transcript.pdf');
+  const tmpPdfPath = path.join(meeting.meetingDir, `transcript.${process.pid}.${nonce}.tmp.pdf`);
+
+  try {
+    let docDefinition = buildTranscriptDocDefinition({
+      meeting,
+      branding,
+      logoAsset,
+    });
+
+    try {
+      await renderPdfFn(docDefinition, tmpPdfPath);
+    } catch (renderErr) {
+      if (logoAsset?.ok && logoAsset.kind === 'svg') {
+        try {
+          if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+        } catch {
+          // ignore
+        }
+        warnings.push('ไม่สามารถเรนเดอร์โลโก้ SVG นี้ใน PDF ได้ (ข้ามโลโก้เพื่อสร้างรายงานต่อ)');
+        logoAsset = { ok: false, warning: null };
+        docDefinition = buildTranscriptDocDefinition({
+          meeting,
+          branding,
+          logoAsset,
+        });
+        await renderPdfFn(docDefinition, tmpPdfPath);
+      } else {
+        throw renderErr;
+      }
+    }
+
+    if (!fs.existsSync(tmpPdfPath)) {
+      throw new Error('ไม่สามารถสร้างไฟล์ PDF บทสนทนาได้');
+    }
+
+    const stat = fs.statSync(tmpPdfPath);
+    if (!stat.isFile() || stat.size < 100) {
+      throw new Error('ไฟล์ PDF บทสนทนาที่สร้างขึ้นว่างเปล่าหรือไม่สมบูรณ์');
+    }
+
+    try {
+      fs.renameSync(tmpPdfPath, pdfPath);
+    } catch (renameErr) {
+      if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY')) {
+        throw new Error(
+          'ไม่สามารถเขียนทับ transcript.pdf ได้เนื่องจากไฟล์กำลังถูกเปิดอยู่ในโปรแกรมอื่น กรุณาปิดไฟล์ PDF เดิมแล้วลองใหม่อีกครั้ง'
+        );
+      }
+      throw renameErr;
+    }
+
+    const updatedAt = new Date().toISOString();
+    const updatedMeeting = recordTranscriptPdfState(projectPath, meetingId, {
+      updatedAt,
+      error: null,
+    });
+
+    return {
+      pdfPath,
+      kind: 'transcript',
+      sizeBytes: stat.size,
+      updatedAt,
+      includeTranscript: true,
+      pdfEngine: PDF_ENGINE_ID,
+      engineName: PDF_ENGINE_DISPLAY_NAME,
+      warnings,
+      meeting: updatedMeeting,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    try {
+      recordTranscriptPdfState(projectPath, meetingId, { error: message });
     } catch {
       // ignore metadata write errors
     }

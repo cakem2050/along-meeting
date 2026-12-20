@@ -12,12 +12,15 @@ import {
   getMeeting,
   saveSummary,
   saveTranscript,
+  updateMeetingMeta,
 } from './meeting-store.mjs';
 import {
   PDF_ENGINE_DISPLAY_NAME,
   PDF_ENGINE_ID,
   buildReportDocDefinition,
+  buildTranscriptDocDefinition,
   generateMeetingPdf,
+  generateTranscriptPdf,
   isAsciiOnly,
   loadLogoAsset,
   markdownToPdfNodes,
@@ -605,4 +608,131 @@ test('buildReportDocDefinition renders optional actionItems timestamp field dire
   const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
   assert.ok(flatText.includes('อ้างอิงเวลา'));
   assert.ok(flatText.includes('04:20'));
+});
+
+test('ensureMeetingsGitignore migrates legacy .gitignore to include transcript.pdf', () => {
+  const projectDir = makeTempDir('meeting-gi-tx-');
+  try {
+    fs.writeFileSync(
+      path.join(projectDir, '.gitignore'),
+      '# Along Meeting audio artifacts (auto-managed by along-meeting)\ndocs/meetings/**/audio/\ndocs/meetings/**/report.pdf\n',
+      'utf-8'
+    );
+    const res = ensureMeetingsGitignore(projectDir);
+    assert.equal(res.updated, true);
+    const content = fs.readFileSync(path.join(projectDir, '.gitignore'), 'utf-8');
+    assert.ok(content.includes('docs/meetings/**/transcript.pdf'));
+    const second = ensureMeetingsGitignore(projectDir);
+    assert.equal(second.updated, false);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('buildTranscriptDocDefinition renders header, bookmarks, multi-round dividers, and full dialogue without summary', () => {
+  const meeting = {
+    id: '2026-12-17-tx-only',
+    title: 'Client Discovery — ระบบแผนที่',
+    template: 'client_discovery',
+    createdAt: '2026-12-17T09:00:00.000Z',
+    transcriptUpdatedAt: '2026-12-17T09:30:00.000Z',
+    durationSec: 1240,
+    speakers: { Me: 'แบงค์ (Tech Lead)', Participant: 'คุณสมชาย (ลูกค้า)', Speaker: 'Speaker' },
+    sessions: [
+      { sessionIndex: 1, source: 'both', recordedAt: '2026-12-17T09:00:00.000Z', durationSec: 600 },
+      { sessionIndex: 2, source: 'both', recordedAt: '2026-12-17T09:15:00.000Z', durationSec: 640 },
+    ],
+    bookmarks: [
+      { id: 'bm-1', timeSec: 42, timestamp: '00:42', tag: 'requirement', text: 'ต้องกรองข้อมูลตามจังหวัดได้' },
+    ],
+    transcriptSegments: [
+      { sessionIndex: 1, startSec: 10, endSec: 25, speakerKey: 'Me', text: 'เริ่มรอบแรกครับ' },
+      { sessionIndex: 2, startSec: 5, endSec: 20, speakerKey: 'Participant', text: 'ต่อรอบสองเรื่องรายงาน' },
+    ],
+  };
+
+  const doc = buildTranscriptDocDefinition({
+    meeting,
+    branding: { pdfOrgName: 'One Geo Survey', pdfFooterText: 'Confidential' },
+  });
+  const flatText = collectText(doc.content).join('\n').replace(/\u200B/g, '');
+  assert.equal(doc.pageSize, 'A4');
+  assert.ok(flatText.includes('ONE GEO SURVEY'));
+  assert.ok(flatText.includes('บทสนทนาฉบับเต็ม'));
+  assert.ok(flatText.includes('แบงค์ (Tech Lead)'));
+  assert.ok(flatText.includes('คุณสมชาย (ลูกค้า)'));
+  assert.ok(!flatText.includes('Speaker,'), 'Unused default speaker key should not appear in participants list');
+  assert.ok(flatText.includes('ต้องกรองข้อมูลตามจังหวัดได้'));
+  assert.ok(flatText.includes('รอบที่ 1'));
+  assert.ok(flatText.includes('รอบที่ 2'));
+  assert.ok(flatText.includes('เริ่มรอบแรกครับ'));
+  assert.ok(flatText.includes('ต่อรอบสองเรื่องรายงาน'));
+});
+
+test('generateTranscriptPdf works without summary and speaker rename marks both PDFs stale with reason speakers', async () => {
+  const projectDir = makeTempDir('meeting-tx-pdf-');
+  const dataDir = makeTempDir('meeting-tx-data-');
+  try {
+    const service = new MeetingService(dataDir);
+    const session = createMeetingSession({
+      projectPath: projectDir,
+      title: 'Transcript Standalone Export Test',
+      template: 'general_mom',
+    });
+    saveTranscript(projectDir, session.id, {
+      engine: 'local_whisper',
+      segments: [
+        { startSec: 0, endSec: 15, speakerKey: 'Me', text: 'ทดสอบส่งออกเฉพาะบทสนทนา' },
+        { startSec: 16, endSec: 30, speakerKey: 'Participant', text: 'ยังไม่ต้องมีสรุปประชุมก็ออก PDF ได้' },
+      ],
+    });
+
+    // Export standalone transcript.pdf via MeetingService (no summary exists yet)
+    const txRes = await service.handleToolCall('app_meeting_export_pdf', {
+      projectPath: projectDir,
+      meetingId: session.id,
+      kind: 'transcript',
+    });
+    assert.equal(txRes.structuredContent.kind, 'transcript');
+    assert.equal(path.basename(txRes.structuredContent.pdfPath), 'transcript.pdf');
+    assert.ok(fs.existsSync(txRes.structuredContent.pdfPath));
+    const header = fs.readFileSync(txRes.structuredContent.pdfPath).subarray(0, 5).toString('utf-8');
+    assert.equal(header, '%PDF-');
+    assert.equal(txRes.structuredContent.snapshot.selectedMeeting.hasTranscriptPdf, true);
+    assert.equal(txRes.structuredContent.snapshot.selectedMeeting.transcriptPdfStale, false);
+
+    // Save summary & export report.pdf
+    saveSummary(projectDir, session.id, {
+      template: 'general_mom',
+      markdown: '# สรุป\n\n## Executive Summary\n- สรุปสั้นๆ',
+    });
+    await generateMeetingPdf({
+      projectPath: projectDir,
+      meetingId: session.id,
+      includeTranscript: true,
+    });
+
+    // Wait 15ms so ISO timestamp strictly advances, then rename speaker
+    await new Promise((r) => setTimeout(r, 15));
+    const updated = updateMeetingMeta(projectDir, session.id, {
+      speakers: { Me: 'สุกภัทร (Lead)', Participant: 'คุณสมชาย (PO)' },
+    });
+
+    assert.ok(updated.speakersUpdatedAt);
+    assert.equal(updated.transcriptPdfStale, true);
+    assert.equal(updated.transcriptPdfStaleReason, 'speakers');
+    assert.equal(updated.pdfReportStale, true);
+    assert.equal(updated.pdfReportStaleReason, 'speakers');
+
+    // Re-exporting transcript.pdf clears transcriptPdfStale
+    const reExport = await generateTranscriptPdf({
+      projectPath: projectDir,
+      meetingId: session.id,
+    });
+    assert.equal(reExport.meeting.transcriptPdfStale, false);
+    assert.equal(reExport.meeting.transcriptPdfStaleReason, null);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });

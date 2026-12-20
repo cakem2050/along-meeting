@@ -61,12 +61,12 @@ export function compileNativeRecorderIfNeeded({ force = false, platform = proces
     return { ok: true, cached: false, binaryPath: binPath };
   }
 
-  if (!fs.existsSync(srcPath)) {
-    return { ok: false, reason: `Swift source not found: ${srcPath}` };
-  }
-
   if (!force && fs.existsSync(binPath)) {
     return { ok: true, cached: true, binaryPath: binPath };
+  }
+
+  if (!fs.existsSync(srcPath)) {
+    return { ok: false, reason: `Swift source not found: ${srcPath}` };
   }
 
   fs.mkdirSync(path.dirname(binPath), { recursive: true });
@@ -207,8 +207,10 @@ export function formatNativeRecorderError(raw) {
 }
 
 export class RecorderManager {
-  constructor(pluginDataDir) {
+  constructor(pluginDataDir, options = {}) {
     this.pluginDataDir = pluginDataDir;
+    this.onChunkFinalized = typeof options.onChunkFinalized === 'function' ? options.onChunkFinalized : null;
+    this.onRecordingStopped = typeof options.onRecordingStopped === 'function' ? options.onRecordingStopped : null;
     this.active = null;
     this._envCache = null;
     this._envCacheAt = 0;
@@ -302,6 +304,23 @@ export class RecorderManager {
     return this.checkEnvironment({ force: true });
   }
 
+  resetPermissions(bundleId = 'com.along.meeting') {
+    if (process.platform === 'darwin') {
+      spawnSync('/usr/bin/tccutil', ['reset', 'ScreenCapture', bundleId], {
+        encoding: 'utf-8',
+        timeout: 5000,
+      });
+      spawnSync('/usr/bin/tccutil', ['reset', 'Microphone', bundleId], {
+        encoding: 'utf-8',
+        timeout: 5000,
+      });
+      this.invalidateEnvironmentCache();
+      this.requestPermissions();
+      this.openSystemSettings('screen');
+    }
+    return this.checkEnvironment({ force: true });
+  }
+
   openSystemSettings(pane = 'screen') {
     if (process.platform === 'darwin') {
       const url =
@@ -333,6 +352,7 @@ export class RecorderManager {
         source: null,
         sessionIndex: null,
         micMuted: false,
+        liveMode: false,
         elapsedSec: 0,
         micLevel: 0,
         micDb: -90,
@@ -353,6 +373,7 @@ export class RecorderManager {
       source: a.source,
       sessionIndex: a.sessionIndex,
       micMuted: Boolean(a.micMuted),
+      liveMode: Boolean(a.liveMode),
       elapsedSec: a.elapsedSec,
       micLevel: a.micLevel,
       micDb: a.micDb,
@@ -373,6 +394,7 @@ export class RecorderManager {
     language = 'th',
     chunkSeconds = 300,
     startMicMuted = false,
+    liveMode = false,
     groupId = null,
   }) {
     if (this.active && (this.active.state === 'recording' || this.active.state === 'paused')) {
@@ -480,6 +502,9 @@ export class RecorderManager {
     if (initialMicMuted) {
       spawnArgs.push('--start-mic-muted');
     }
+    if (process.platform === 'darwin' && process.env.ALONG_MEETING_DISABLE_HELPER_MENUBAR === '1') {
+      spawnArgs.push('--no-menubar');
+    }
     const proc = spawn(binPath, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
     const state = {
@@ -490,8 +515,10 @@ export class RecorderManager {
       source,
       sessionIndex,
       micMuted: initialMicMuted,
+      liveMode: Boolean(liveMode),
       isAppend,
       prevStatus,
+      stopNotified: false,
       state: 'starting',
       elapsedSec: 0,
       micLevel: 0,
@@ -626,6 +653,18 @@ export class RecorderManager {
         } catch {
           // ignore
         }
+        if (this.onChunkFinalized) {
+          try {
+            this.onChunkFinalized({
+              projectPath,
+              meetingId: session.id,
+              chunk: chunkEntry,
+              liveMode: state.liveMode,
+            });
+          } catch {
+            // Live pipeline hook must never disrupt recording
+          }
+        }
       } else if (ev.type === 'stopped') {
         const finalChunks = Array.isArray(ev.chunks) && ev.chunks.length > 0 ? ev.chunks : state.chunks;
         state.chunks = finalChunks;
@@ -641,10 +680,14 @@ export class RecorderManager {
               lastError: null,
             });
           } else {
-            const nextStatus =
-              isAppend && (prevStatus === 'summarized' || prevStatus === 'transcribed')
-                ? prevStatus
-                : 'recorded';
+            const diskSnapshot = getMeeting(projectPath, session.id, { includeContent: false });
+            const nextStatus = diskSnapshot?.hasSummary
+              ? 'summarized'
+              : diskSnapshot?.hasTranscript
+                ? 'transcribed'
+                : isAppend && (prevStatus === 'summarized' || prevStatus === 'transcribed')
+                  ? prevStatus
+                  : 'recorded';
             updateMeetingMeta(
               projectPath,
               session.id,
@@ -657,6 +700,20 @@ export class RecorderManager {
           }
         } catch {
           // ignore
+        }
+        if (!state.stopNotified && this.onRecordingStopped) {
+          state.stopNotified = true;
+          try {
+            this.onRecordingStopped({
+              projectPath,
+              meetingId: session.id,
+              chunks: finalChunks,
+              liveMode: state.liveMode,
+              aborted: false,
+            });
+          } catch {
+            // Live pipeline hook must never disrupt recording cleanup
+          }
         }
       } else if (ev.type === 'error') {
         state.lastError = ev.message || ev.code || 'Recording error';
@@ -692,12 +749,16 @@ export class RecorderManager {
               lastError: exitError,
             });
           } else {
-            const nextStatus =
-              isAppend && (prevStatus === 'summarized' || prevStatus === 'transcribed')
-                ? prevStatus
-                : state.chunks.length > 0
-                  ? 'recorded'
-                  : 'error';
+            const diskSnapshot = getMeeting(projectPath, session.id, { includeContent: false });
+            const nextStatus = diskSnapshot?.hasSummary
+              ? 'summarized'
+              : diskSnapshot?.hasTranscript
+                ? 'transcribed'
+                : isAppend && (prevStatus === 'summarized' || prevStatus === 'transcribed')
+                  ? prevStatus
+                  : state.chunks.length > 0
+                    ? 'recorded'
+                    : 'error';
             updateMeetingMeta(
               projectPath,
               session.id,
@@ -710,6 +771,20 @@ export class RecorderManager {
           }
         } catch {
           // ignore
+        }
+        if (!state.stopNotified && this.onRecordingStopped) {
+          state.stopNotified = true;
+          try {
+            this.onRecordingStopped({
+              projectPath,
+              meetingId: session.id,
+              chunks: state.chunks,
+              liveMode: state.liveMode,
+              aborted: Boolean(exitError),
+            });
+          } catch {
+            // ignore
+          }
         }
       }
       const waiters = state.stopWaiters.splice(0);

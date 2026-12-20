@@ -1040,10 +1040,16 @@ final class RecordingMenuBarController: NSObject {
     }
 }
 
+#if !ALONG_MEETING_EMBEDDED_RECORDER
 @main
 struct MeetingAudioCaptureMain {
     static func main() {
-        let args = CommandLine.arguments
+        runMeetingAudioCapture(args: CommandLine.arguments)
+    }
+}
+#endif
+
+func runMeetingAudioCapture(args: [String]) {
         let emitter = JsonEmitter()
 
         if args.contains("--check-permissions") {
@@ -1074,6 +1080,7 @@ struct MeetingAudioCaptureMain {
             var chunkSeconds: Double = 300.0
             var startChunkIndex = 1
             var startMicMuted = false
+            var disableMenuBar = false
             var title = "Along Meeting"
             var i = 1
             while i < args.count {
@@ -1088,6 +1095,8 @@ struct MeetingAudioCaptureMain {
                     if i + 1 < args.count, let v = Int(args[i + 1]) { startChunkIndex = max(1, v); i += 1 }
                 case "--start-mic-muted":
                     startMicMuted = true
+                case "--no-menubar":
+                    disableMenuBar = true
                 case "--title":
                     if i + 1 < args.count { title = args[i + 1]; i += 1 }
                 default:
@@ -1102,7 +1111,7 @@ struct MeetingAudioCaptureMain {
             }
 
             let app = NSApplication.shared
-            app.setActivationPolicy(.accessory)
+            app.setActivationPolicy(disableMenuBar ? .prohibited : .accessory)
 
             let recorder = DualChannelRecorder(
                 outputDir: URL(fileURLWithPath: outputDirPath),
@@ -1176,21 +1185,24 @@ struct MeetingAudioCaptureMain {
                     exit(5)
                 }
 
-                await MainActor.run {
-                    let ctrl = RecordingMenuBarController(
-                        recorder: recorder,
-                        meetingTitle: capturedTitle,
-                        canMuteMic: canMuteMic,
-                        initialMicMuted: capturedStartMuted,
-                        onRequestStop: triggerStop
-                    )
-                    ctrl.setup()
-                    menuBarController = ctrl
-                }
+                let shouldShowMenuBar = !disableMenuBar
+                if shouldShowMenuBar {
+                    await MainActor.run {
+                        let ctrl = RecordingMenuBarController(
+                            recorder: recorder,
+                            meetingTitle: capturedTitle,
+                            canMuteMic: canMuteMic,
+                            initialMicMuted: capturedStartMuted,
+                            onRequestStop: triggerStop
+                        )
+                        ctrl.setup()
+                        menuBarController = ctrl
+                    }
 
-                recorder.onStatusUpdate = { elapsed, isPaused, isMuted in
-                    Task { @MainActor in
-                        menuBarController?.update(elapsedSec: elapsed, paused: isPaused, micMuted: isMuted)
+                    recorder.onStatusUpdate = { elapsed, isPaused, isMuted in
+                        Task { @MainActor in
+                            menuBarController?.update(elapsedSec: elapsed, paused: isPaused, micMuted: isMuted)
+                        }
                     }
                 }
 
@@ -1240,7 +1252,6 @@ struct MeetingAudioCaptureMain {
 
         emitter.emit([
             "type": "usage",
-            "commands": ["--check-permissions", "--request-permissions", "--record --output-dir <dir> --source <both|mic|system> --chunk-seconds <300> [--start-chunk-index <1>] [--start-mic-muted] [--title <name>]"],
+            "commands": ["--check-permissions", "--request-permissions", "--record --output-dir <dir> --source <both|mic|system> --chunk-seconds <300> [--start-chunk-index <1>] [--start-mic-muted] [--no-menubar] [--title <name>]"],
         ])
-    }
 }

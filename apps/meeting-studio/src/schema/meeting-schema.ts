@@ -90,22 +90,31 @@ export const MeetingItemSchema = z.object({
   bookmarks: z.array(BookmarkSchema).default([]),
   hasTranscript: z.boolean().default(false),
   hasSummary: z.boolean().default(false),
+  summaryStage: z.enum(['live_draft', 'final']).nullable().optional(),
   hasPdfReport: z.boolean().optional(),
+  hasTranscriptPdf: z.boolean().optional(),
   transcribedChunkIndices: z.array(z.number()).default([]),
   untranscribedChunkIndices: z.array(z.number()).default([]),
   untranscribedChunkCount: z.number().default(0),
   hasPendingAudio: z.boolean().default(false),
   summaryStale: z.boolean().default(false),
   pdfReportStale: z.boolean().optional(),
+  pdfReportStaleReason: z.enum(['summary', 'speakers']).nullable().optional(),
+  transcriptPdfStale: z.boolean().optional(),
+  transcriptPdfStaleReason: z.enum(['transcript', 'speakers']).nullable().optional(),
   audioUpdatedAt: z.string().nullable().optional(),
   transcriptUpdatedAt: z.string().nullable().optional(),
   summaryUpdatedAt: z.string().nullable().optional(),
+  speakersUpdatedAt: z.string().nullable().optional(),
   pdfReportUpdatedAt: z.string().nullable().optional(),
   pdfReportIncludesTranscript: z.boolean().optional(),
   pdfReportError: z.string().nullable().optional(),
+  transcriptPdfUpdatedAt: z.string().nullable().optional(),
+  transcriptPdfError: z.string().nullable().optional(),
   transcriptPath: z.string().nullable().optional(),
   summaryPath: z.string().nullable().optional(),
   pdfReportPath: z.string().nullable().optional(),
+  transcriptPdfPath: z.string().nullable().optional(),
   transcriptMarkdown: z.string().optional(),
   summaryMarkdown: z.string().optional(),
   transcriptSegments: z.array(TranscriptSegmentSchema).optional(),
@@ -121,6 +130,7 @@ export const RecordingStatusSchema = z.object({
   source: z.string().nullable(),
   sessionIndex: z.number().nullable().optional(),
   micMuted: z.boolean().default(false),
+  liveMode: z.boolean().optional().default(false),
   elapsedSec: z.number(),
   micLevel: z.number(),
   micDb: z.number(),
@@ -167,6 +177,32 @@ export const BackgroundAgentJobSchema = z.object({
   error: z.string().nullable().optional(),
 });
 
+export const LivePipelineStatusSchema = z.object({
+  meetingId: z.string(),
+  enabled: z.boolean().default(true),
+  paused: z.boolean().default(false),
+  userPaused: z.boolean().default(false),
+  status: z.string().default('listening'),
+  sttEngine: z.string().nullable().optional(),
+  summaryEngine: z.string().nullable().optional(),
+  liveSpeedPreset: z.string().optional(),
+  liveModel: z.string().nullable().optional(),
+  liveChunkSeconds: z.number().default(60),
+  summaryEveryChunks: z.number().default(2),
+  pendingChunkCount: z.number().default(0),
+  processedChunks: z.number().default(0),
+  skippedSilentChunks: z.number().default(0),
+  currentChunkIndex: z.number().nullable().optional(),
+  progressMessage: z.string().nullable().optional(),
+  lastTranscriptAt: z.string().nullable().optional(),
+  lastSummaryAt: z.string().nullable().optional(),
+  cooldownUntil: z.number().nullable().optional(),
+  degradedReason: z.string().nullable().optional(),
+  needsAuth: z.boolean().optional(),
+  lastError: z.string().nullable().optional(),
+  logs: z.array(BackgroundJobLogSchema).default([]).optional(),
+});
+
 export const DispatchBackgroundResultSchema = z.object({
   ok: z.boolean(),
   runner: z.string().optional(),
@@ -206,10 +242,17 @@ export const MeetingConfigUiSchema = z.object({
   defaultTemplate: z.string(),
   defaultLanguage: z.string(),
   chunkSeconds: z.number(),
+  liveModeEnabled: z.boolean().optional().default(false),
+  liveSpeedPreset: z.enum(['fast', 'balanced', 'saver', 'custom']).optional().default('fast'),
+  liveChunkSecondsFast: z.number().optional().default(30),
+  liveChunkSecondsNative: z.number().optional().default(60),
+  liveSummaryEveryChunks: z.number().optional().default(2),
+  liveAutoFinalPolish: z.boolean().optional().default(true),
   whisperBinaryPath: z.string(),
   whisperModelPath: z.string(),
   agyCliPath: z.string().optional(),
   agyCliModel: z.string().optional(),
+  liveAgyCliModel: z.string().optional(),
   detectedWhisperBinary: z.string().nullable().optional(),
   detectedWhisperModel: z.string().nullable().optional(),
   detectedAgyCli: z.string().nullable().optional(),
@@ -241,15 +284,36 @@ export const RecentProjectSchema = z.object({
   isCurrent: z.boolean().default(false),
 });
 
+export const WhisperDownloadStatusSchema = z.object({
+  state: z.enum(['idle', 'downloading', 'verifying', 'ready', 'error', 'cancelled']).default('idle'),
+  modelFileName: z.string().optional(),
+  targetPath: z.string().optional(),
+  downloadedBytes: z.number().default(0),
+  totalBytes: z.number().default(0),
+  percent: z.number().default(0),
+  speedBps: z.number().default(0),
+  error: z.string().nullable().optional(),
+  updatedAt: z.string().optional(),
+});
+
+export const RuntimeInfoSchema = z.object({
+  mode: z.enum(['mcp', 'standalone']).default('mcp'),
+  defaultLibraryPath: z.string().nullable().optional(),
+  keychainManaged: z.boolean().default(false),
+  whisperDownload: WhisperDownloadStatusSchema.optional(),
+});
+
 export const MeetingSnapshotSchema = z.object({
   projectPath: z.string(),
   generatedAt: z.string(),
+  runtime: RuntimeInfoSchema.optional(),
   environment: EnvironmentSchema,
   config: MeetingConfigUiSchema,
   templates: z.array(TemplateInfoSchema),
   recording: RecordingStatusSchema,
   transcriptionJob: TranscriptionJobSchema.nullable().optional(),
   backgroundAgentJob: BackgroundAgentJobSchema.nullable().optional(),
+  livePipeline: LivePipelineStatusSchema.nullable().optional(),
   groups: z.array(MeetingGroupSchema).default([]),
   meetings: z.array(MeetingItemSchema),
   selectedMeeting: MeetingItemSchema.nullable(),
@@ -305,6 +369,7 @@ export const AudioPlaybackSchema = z.object({
 
 export const ExportPdfResultSchema = z.object({
   pdfPath: z.string(),
+  kind: z.enum(['report', 'transcript']).optional(),
   sizeBytes: z.number(),
   updatedAt: z.string(),
   includeTranscript: z.boolean(),
@@ -353,6 +418,7 @@ export type RecordingStatus = z.infer<typeof RecordingStatusSchema>;
 export type TranscriptionJob = z.infer<typeof TranscriptionJobSchema>;
 export type BackgroundJobLog = z.infer<typeof BackgroundJobLogSchema>;
 export type BackgroundAgentJob = z.infer<typeof BackgroundAgentJobSchema>;
+export type LivePipelineStatus = z.infer<typeof LivePipelineStatusSchema>;
 export type DispatchBackgroundResult = z.infer<typeof DispatchBackgroundResultSchema>;
 export type RecentProject = z.infer<typeof RecentProjectSchema>;
 export type PickFolderResult = z.infer<typeof PickFolderResultSchema>;
