@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
+### Added
+
+- **Standalone Native macOS Menu Bar App (`Along Meeting.app`):** SwiftUI Menu Bar Popover (`⌥⌘R` to record, `⌘O` for Full Studio), `WKWebView` Full Studio window, embedded Node.js local sidecar server with token auth, macOS Keychain secret storage (`GEMINI_API_KEY`), and native `AppIcon.icns` (Obsidian Waveform).
+- **Universal 2 macOS `.dmg` & 1-Line Installer:** Cross-architecture `arm64 + x86_64` DMG build script (`npm run build:macos:universal`), Hardened Runtime entitlements, `scripts/install-macos.sh`, local code-signing cert helper (`npm run setup:macos:cert`), and automated `build-macos-dmg` GitHub Actions release job.
+- **Live Incremental Mode (`LiveConsole` & `LivePipelineManager`):** Real-time chunk transcription and incremental MOM drafts while recording, configurable speed presets (`fast` / `balanced` / `saver` / `custom`), and automatic Final Polish + PDF export upon stopping.
+- **On-Demand Offline Whisper Downloader & Large-Audio Auto-Batching:** One-click `ggml-large-v3-turbo-q5_0.bin` model download with live progress/cancel in Settings, plus automatic media-budget slicing and multi-batch summarization (`native-audio-planner.mjs`) for long recordings.
+
+### Changed
+
+- **macOS Native Studio Craft UI Overhaul (Plugin & Standalone App):** Upgraded typography to native `SF Pro` + offline variable `Anuphan` (loopless Thai, reducing singlefile UI bundle size by ~55%), macOS Sequoia Charcoal / Alabaster Paper surfaces, tonal filled controls with top specular highlights, elevated segmented controls, and WCAG AA accessible Apple Blue (`#0071E3` / `#0066D6`) & Voice Memos Crimson REC accents.
+- **2-Pane Preferences Dialog (`SettingsModal`):** Replaced the single-column developer form with a 4-section macOS/Linear Preferences layout (`เสียงและสิทธิ์`, `AI & ถอดเสียง`, `สรุปสด (Live)`, `รายงาน PDF`) featuring contextual engine views, collapsed `ขั้นสูง` disclosure, live PDF header preview, and automatic top-tab collapse on narrow Antigravity Side Panes (`≤ 640px`).
+- **Documentation & Visuals:** Updated `README.md` with Dual-Mode installation guides and refreshed all Studio & Settings screenshots (`docs/images/`).
+
+### Fixed
+
+- **macOS Screen Recording TCC Persistence:** Embedded `DualChannelRecorder` directly into `Contents/MacOS/AlongMeeting` (`com.along.meeting`) so macOS attributes Screen Recording permission to the app bundle itself, prioritized prebuilt native binaries on macOS, and added a 1-click TCC `รีเซ็ต` action in Settings.
+- **UI Polish:** Fixed WebKit `SummaryView` Re-analyze Action Bar wrapping, normalized native `<select>` appearance across macOS WebKit and Chromium, and improved Thai diacritic line clearance in sidebar items.
+
 ## [1.1.3] - 2026-12-11
 
 ### Fixed
